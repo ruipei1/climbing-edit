@@ -1,0 +1,18 @@
+# Personal footage, soundtracks, and edit decisions
+*.mov
+*.MOV
+*.mp4
+*.MP4
+*.m4v
+*.mkv
+*.mp3
+*.wav
+*.m4a
+*.review.json
+* - auto edit.json
+
+# Local runtime files
+__pycache__/
+.DS_Store
+.raw-climb-*/
+.climbing-review-*/

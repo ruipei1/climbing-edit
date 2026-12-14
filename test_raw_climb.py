@@ -1,9 +1,10 @@
 """Small synthetic wall and camera tests. No private footage or speech model required."""
 import unittest
+from pathlib import Path
 
 from raw_climb import (
     attempts, camera_levels, camera_path, conversations, describe, evidence,
-    framing, landings, needs_pan, track_people,
+    framing, landings, needs_pan, plan_edit, track_people,
 )
 
 
@@ -39,29 +40,31 @@ class MovementTests(unittest.TestCase):
                 people.append(person(0.11 + (i-69)*0.04))
             frames.append(dict(t=i, cut=False, shift=[0, 0], people=people))
         for anchor in (None, (8, 0.48, 0.57)):
-            track, _, _, _ = track_people(frames, len(frames), 1, anchor)
+            track, _, _, _ = track_people(frames, len(frames), 1, anchor, editing="updated")
             self.assertIsNotNone(track[24])
             self.assertTrue(all(p is None for p in track[25:69]))
             self.assertIsNotNone(track[70])
 
     def test_shift_of_feet_with_fixed_hips_is_activity(self):
         track = [pose(0.4, step=0 if i < 10 else 0.032) for i in range(20)]
-        action, _ = evidence(track, [0]*20, [[p] for p in track], 1)
+        args = (track, [0]*20, [[p] for p in track], 1)
+        classic, _ = evidence(*args)
+        self.assertFalse(any(classic))
+        action, _ = evidence(*args, editing="updated")
         self.assertTrue(any(action[8:12]))
         self.assertFalse(any(action[0:5] + action[15:]))
 
-    def test_preserve_short_setups_trim_long_rest(self):
+    def test_classic_splits_six_second_pause_updated_keeps_setup(self):
         action = [2 <= i < 6 or 12 <= i < 17 or 49 <= i < 58 for i in range(60)]
-        bouts = attempts(action, [False]*60, [0]*60, [pose(0.46)]*60)
-        self.assertEqual(len(bouts), 2)
-        self.assertLessEqual(bouts[0][0], 2)
-        self.assertGreaterEqual(bouts[0][1], 17)
-        self.assertGreaterEqual(bouts[1][0] - bouts[0][1], 20)
+        args = ([False]*60, [0]*60, [pose(0.46)]*60)
+        self.assertEqual(attempts(action.copy(), *args), [[1, 8], [11, 19], [48, 60]])
+        self.assertEqual(attempts(action.copy(), *args, editing="updated"), [[0, 21], [47, 60]])
 
     def test_no_bridge_across_camera_cut(self):
         track = [pose(0.4)]*20
-        self.assertEqual(attempts([True]*20, [False]*20, [0]*10+[1]*10, track),
-                         [[0, 10], [10, 20]])
+        for mode in ("classic", "updated"):
+            self.assertEqual(attempts([True]*20, [False]*20, [0]*10+[1]*10, track, editing=mode),
+                             [[0, 10], [10, 20]])
 
     def test_landing_needs_an_actual_descent(self):
         ground = [False]*12 + [True]*6
@@ -71,6 +74,28 @@ class MovementTests(unittest.TestCase):
 
 
 class CameraTests(unittest.TestCase):
+    def test_default_classic_and_updated_share_camera_and_reactions(self):
+        frames = [dict(t=i, cut=False, shift=[0, 0], people=[person(0.8 - 0.012*i)])
+                  for i in range(40)]
+        video = dict(width=1080, height=1920, duration=40)
+        audio = dict(transcript="test", phrases=[dict(start=15, end=16, text="Nice move!")], sounds=[])
+        args = (Path(__file__), video, frames, audio, None)
+        default = plan_edit(*args)
+        self.assertEqual(default["editing"], "classic")
+        self.assertEqual(default, plan_edit(*args, editing="classic"))
+        updated = plan_edit(*args, editing="updated")
+        self.assertEqual(updated["editing"], "updated")
+        # An uninterrupted ascent produces the same interval in both modes.
+        shot, = default["shots"]
+        self.assertEqual((shot["start"], shot["end"]), (0, 40))
+        self.assertEqual(shot["framing"], "smooth pan")
+        self.assertGreaterEqual(shot["crop_fraction"], 0.5)
+        self.assertEqual(shot["reactions"], [[15, 16]])
+        for field in ("centers", "crop_fraction", "reactions"):
+            self.assertEqual(shot[field], updated["shots"][0][field])
+        self.assertEqual(camera_levels(default["shots"], 30, True),
+                         camera_levels(updated["shots"], 30, True))
+
     def test_sway_is_inside_dead_zone(self):
         fraction, centers, mode = framing([pose(0.5, 0.45+0.03*(i%2)) for i in range(25)], 0, 25)
         self.assertEqual(mode, "locked")
@@ -102,13 +127,19 @@ class CameraTests(unittest.TestCase):
 
 
 class SoundTests(unittest.TestCase):
-    def test_chatter_does_not_earn_a_ground_shot(self):
-        audio = dict(phrases=[], sounds=[dict(start=i, voice=1, laughter=0) for i in range(15)])
+    def test_only_classic_keeps_sustained_speech_without_a_transcript(self):
+        audio = dict(phrases=[], sounds=[dict(start=i, end=i+1, voice=1, laughter=0) for i in range(15)])
+        shot, = conversations([True]*15, audio, 15)
+        self.assertEqual(shot[:2], (0, 15))
+        self.assertEqual(conversations([True]*15, audio, 15, editing="updated"), [])
+
+    def test_updated_requires_route_or_reaction_for_ground_shot(self):
+        audio = dict(phrases=[], sounds=[dict(start=i, end=i+1, voice=1, laughter=0) for i in range(15)])
         for text in ("", "Did you see who was standing right there by the table?"):
             audio["phrases"] = [dict(start=2, end=8, text=text)]
-            self.assertEqual(conversations([True]*15, audio, 15), [])
+            self.assertEqual(conversations([True]*15, audio, 15, editing="updated"), [])
         audio["phrases"] = [dict(start=2, end=8, text="Nice move on the crux!")]
-        self.assertEqual(len(conversations([True]*15, audio, 15)), 1)
+        self.assertEqual(len(conversations([True]*15, audio, 15, editing="updated")), 1)
 
     def test_reaction_time_is_relative_to_the_edit(self):
         shots = [dict(start=15, end=20, kind="climb"),

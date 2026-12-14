@@ -292,6 +292,10 @@ def main():
         help="Analyze raw footage and save decisions without exporting video",
     )
     parser.add_argument(
+        "--editing", choices=("classic", "updated"),
+        help="Raw cut selection (default: classic). Both modes use stabilized framing and the current audio mix.",
+    )
+    parser.add_argument(
         "--subject",
         metavar="TIME,X,Y",
         help="Optional climber anchor in top-left normalized image coordinates",
@@ -333,6 +337,8 @@ def main():
         args.raw, args.review = args.review, None
     if sum(x is not None for x in (args.review, args.mix_existing, args.raw, args.use_plan)) != 1:
         parser.error("Provide raw footage, a review JSON, --use-plan JSON, or --mix-existing EDIT.")
+    if args.editing and not args.raw:
+        parser.error("--editing applies only when analyzing a raw movie. Saved plans already contain cuts.")
     if args.denoise is None:
         args.denoise = args.mix_existing is None
     if args.raw or args.use_plan:

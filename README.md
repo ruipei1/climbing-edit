@@ -14,12 +14,21 @@ For a fresh analysis of footage that already has an edit, use a new output name.
 python3 apply_review.py "/path/to/your-footage.mov" --output "/path/to/second edit.mp4" --music "/path/to/music.mp3" --no-grade
 ```
 
-## What the automatic edit keeps
+## Choose the cuts
 
-- The editor follows the person making sustained climbing movements. A second, closer search around recent poses helps recover small climbers high on a wall. After a long gap, a similar shirt on the ground alone cannot reestablish identity.
-- Short pauses, reaches and changes of foot placement stay together. The editor trims long rests, protects the approach to a new high point, and looks for the last part of a descent and the return to the ground. On long ascents it can start with a brief view of the full wall.
+**Classic cuts are the default** for raw movies. Classic joins movements separated by up to four inactive seconds, trims repeated attempts, and keeps immediate catches. It can include a ground conversation based on voices or laughter alone. It can skip a slow setup or the descent back to the floor.
+
+Use `--editing updated` to join pauses of up to twelve seconds, give more weight to changes in foot placement, and look for a high point and a landing. This mode uses stricter checks when the climber disappears and requires a recognized route or reaction phrase for a standalone conversation. It can start a long ascent with a brief view of the full wall.
+
+```sh
+python3 apply_review.py "/path/to/your-footage.mov" --editing updated --output "/path/to/alternate edit.mp4"
+```
+
+## Camera and sound in both modes
+
+- Both modes use the current pose detector. A second, closer search around recent poses helps recover small climbers high on a wall. The modes use different rules to match detections across gaps, so classic cuts can differ from exports made with an older detector.
 - Automatic crops vary by shot, up to 2×. The editor holds the frame steady while there is room to move, pans smoothly to leave space for the next moves and goes wide when uncertain. Subpixel pans use Core Image via `SmoothPan.swift`. A source that cuts off the top of the wall will still cut off those moves.
-- The editor lowers the camera sound, raises it gently around likely reactions, and gives confirmed ground dialogue more volume. A supplied song runs continuously across cuts and ducks under voices. Background voices can still be audible, particularly when they overlap a reaction.
+- The editor lowers the camera sound, raises it gently around likely reactions, and gives ground conversations more volume. A supplied song runs continuously across cuts and ducks under voices. Background voices can still be audible, particularly when they overlap a reaction.
 
 Raw footage, saved plans and reviewed cuts get automatic wind and steady noise reduction during export. The editor eases off when speech or a brief sound rises above the background. It prints the duration of detected noise and bypasses clean audio. Music is mixed afterward. Use `--no-denoise` to skip noise reduction. The volume adjustments and fades still apply.
 
@@ -33,7 +42,7 @@ To generate just the cut list, add `--plan-only` to the original command. To mak
 python3 apply_review.py --use-plan "/path/to/your-footage - auto edit.json" --output "/path/to/revised edit.mp4"
 ```
 
-Reusing a saved plan preserves its original timing and zoom, including any old framing mistakes. Run the raw movie through the updated analyzer to get new tracking and cuts. Pass your music choice again on export.
+Reusing a saved plan preserves its original timing and zoom, including any old framing mistakes. The `editing` field records which rules created the plan. To change modes or regenerate framing, run the raw movie again with a new output name. Pass your music choice again on export.
 
 You can remove an entire shot by deleting its entry. Keep shots in chronological order. Each `centers` entry gives seconds from the start of that shot and the normalized horizontal and vertical center. If you change the duration, keep all keys within the new length. One key holds the camera still. Optional `reactions` pairs use absolute seconds on the original movie’s timeline. For an original wide shot, set `crop_fraction` to `1` and `centers` to `[[0, 0.5, 0.5]]`.
 
@@ -51,6 +60,6 @@ This processes the existing soundtrack. If it already includes music, use the ve
 
 Use macOS with Python 3.9 or newer, Apple’s Command Line Tools (Swift and C), and FFmpeg and FFprobe. The script can also use those binaries from an installed copy of CapCut. Keep the files in this folder together. Running an edit requires temporary space alongside the output for the retained shots, a working copy of the audio, and the export.
 
-Pose and sound analysis run on the Mac. On macOS 26 with a matching Swift toolchain and an installed Apple speech model, the script also uses the on-device transcript to identify route discussion and reactions. The default language is US English. Set another locale with `--language fr-FR`, for example. Standalone ground dialogue requires a recognized route or reaction phrase. The current vocabulary is English. With no transcript, the editor can still preserve a visible return and bring up laughter within a retained shot. Background speech alone does not create a new shot.
+Pose and sound analysis run on the Mac. On macOS 26 with a matching Swift toolchain and an installed Apple speech model, the script also uses the on-device transcript to identify route discussion and reactions. The default language is US English. Set another locale with `--language fr-FR`, for example. The route and reaction vocabulary is English. Both modes can bring up laughter within a retained shot even without a transcript.
 
 Run `python3 -m unittest -v` from this folder for the synthetic tracking, camera, cutting and audio checks.

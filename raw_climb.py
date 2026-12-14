@@ -63,7 +63,87 @@ def describe(p, aspect, offset):
     }
 
 
-def track_people(frames, duration, aspect, anchor):
+def link_classic(primary, tracks, subject, scenes, aspect):
+    """Match fragments by their median appearance, allowing a large rope catch."""
+    count = len(subject)
+    # Reacquire the selected climber after occlusion, without following a simultaneous belayer.
+    for tr in sorted((tr for tr in tracks if tr is not primary), key=lambda q: -q["rank"]):
+        obs = tr["obs"]
+        if sum(subject[i] is not None for i in obs) > 0.12 * len(obs):
+            continue
+        color = shirt_difference(primary["color"], tr["color"])
+        if color > 0.19 or min(tr["rank"], len(obs)) < 2:
+            continue
+        same_scene = any(subject[i] is not None and scenes[i] == tr["scene"] for i in range(count))
+        if same_scene:
+            lo, hi = min(obs), max(obs)
+            ends = [
+                (abs(j - i), distance(subject[j]["xy"], obs[i]["xy"], aspect), obs[i]["size"])
+                for i in (lo, hi)
+                for j in range(max(0, i - 45), min(count, i + 46))
+                if subject[j] is not None and scenes[j] == tr["scene"]
+            ]
+            if ends:
+                gap, dist, size = min(ends)
+                limit = max(0.10, size * (1.1 + 0.12 * gap))
+                if color < 0.14 and len(obs) >= 8 and gap <= 4:
+                    limit = max(limit, 0.48)  # A rope catch can move several body lengths in one sample.
+                if dist > limit:
+                    continue
+            elif color > 0.12:
+                continue
+        for i, p in obs.items():
+            if subject[i] is None:
+                subject[i] = p
+
+
+def link_updated(primary, tracks, subject, scenes, aspect):
+    """Extend only from compatible endpoints, with stricter long-gap checks."""
+    # Extend from a connected endpoint first. Reconsider later fragments after
+    # each link (e.g. upper wall -> partial occlusion -> return from above).
+    pending = [tr for tr in tracks if tr is not primary]
+    while pending:
+        choices = []
+        for tr in pending:
+            obs = tr["obs"]
+            if sum(subject[i] is not None for i in obs) > 0.12 * len(obs):
+                continue
+            known = [j for j, p in enumerate(subject) if p and scenes[j] == tr["scene"]]
+            if not known:
+                # A new camera angle requires appearance and actual climbing evidence.
+                if (shirt_difference(primary["color"], tr["color"]) < 0.13 and
+                        tr["rank"] >= 4 and any(high_hand(p) for p in obs.values())):
+                    choices.append((5, tr))
+                continue
+            for i in (min(obs), max(obs)):
+                j = min(known, key=lambda k: abs(k-i))
+                gap, p, q = abs(i-j), obs[i], subject[j]
+                scale = min(p["size"], q["size"])
+                if max(p["size"], q["size"]) > 1.95 * scale:
+                    continue
+                space = distance(p["world"], q["world"], aspect) / scale
+                # Use clothes near the join. Across a long shot the lighting,
+                # body angle and visible part of the shirt can change markedly.
+                colors = [o["shirt"] for t, o in obs.items() if abs(t-i) <= 7 and o["shirt"]]
+                color = shirt_difference(primary["color"], list(map(statistics.median, zip(*colors))))
+                if gap > 18:
+                    # After a long absence only accept a close upper-wall return.
+                    # A similar shirt alone is never a link to a person on the ground.
+                    if max(p["xy"][1], q["xy"][1]) > 0.62 or space > 1.55 or color > 0.14:
+                        continue
+                elif space > min(2.35, 1.25 + 0.16 * gap) or color > 0.22:
+                    continue
+                choices.append((space + 2 * color + 0.02 * gap, tr))
+        if not choices:
+            break
+        link = min(choices, key=lambda pair: pair[0])[1]
+        pending.remove(link)
+        for i, p in link["obs"].items():
+            if subject[i] is None:
+                subject[i] = p
+
+
+def track_people(frames, duration, aspect, anchor, *, editing="classic"):
     """Associate poses within shots, then prefer the identity that actually climbs."""
     count = max(1, math.ceil(duration))
     scene = -1
@@ -92,10 +172,11 @@ def track_people(frames, duration, aspect, anchor):
                 jump = distance(prev["world"], p["world"], aspect) / size
                 color = shirt_difference(prev["shirt"], p["shirt"])
                 scale = abs(math.log(p["size"] / prev["size"]))
-                # A very large foreground detection must not make a jump to the floor
-                # look small in units of body length.
-                if (scale > math.log(1.95) or jump > min(2.3, 1.25 + 0.19 * dt)
-                        or (color > 0.35 and jump > 0.50)):
+                if editing == "classic":
+                    if jump > min(3.3, 1.35 + 0.23 * dt) or (color > 0.40 and jump > 0.50):
+                        continue
+                elif (scale > math.log(1.95) or jump > min(2.3, 1.25 + 0.19 * dt)
+                      or (color > 0.35 and jump > 0.50)):
                     continue
                 cost = jump + 1.75 * color + 0.30 * scale + 0.055 * min(12, dt - 1)
                 pairs.append((cost, k, n))
@@ -145,48 +226,8 @@ def track_people(frames, duration, aspect, anchor):
     subject = [None] * count
     for t, p in primary["obs"].items():
         subject[t] = p
-    # Extend from a connected endpoint first. Reconsider later fragments after
-    # each link (e.g. upper wall -> partial occlusion -> return from above).
-    pending = [tr for tr in tracks if tr is not primary]
-    while pending:
-        choices = []
-        for tr in pending:
-            obs = tr["obs"]
-            if sum(subject[i] is not None for i in obs) > 0.12 * len(obs):
-                continue
-            known = [j for j, p in enumerate(subject) if p and scenes[j] == tr["scene"]]
-            if not known:
-                # A new camera angle requires appearance and actual climbing evidence.
-                if (shirt_difference(primary["color"], tr["color"]) < 0.13 and
-                        tr["rank"] >= 4 and any(high_hand(p) for p in obs.values())):
-                    choices.append((5, tr))
-                continue
-            for i in (min(obs), max(obs)):
-                j = min(known, key=lambda k: abs(k-i))
-                gap, p, q = abs(i-j), obs[i], subject[j]
-                scale = min(p["size"], q["size"])
-                if max(p["size"], q["size"]) > 1.95 * scale:
-                    continue
-                space = distance(p["world"], q["world"], aspect) / scale
-                # Use clothes near the join. Across a long shot the lighting,
-                # body angle and visible part of the shirt can change markedly.
-                colors = [o["shirt"] for t, o in obs.items() if abs(t-i) <= 7 and o["shirt"]]
-                color = shirt_difference(primary["color"], list(map(statistics.median, zip(*colors))))
-                if gap > 18:
-                    # After a long absence only accept a close upper-wall return.
-                    # A similar shirt alone is never a link to a person on the ground.
-                    if max(p["xy"][1], q["xy"][1]) > 0.62 or space > 1.55 or color > 0.14:
-                        continue
-                elif space > min(2.35, 1.25 + 0.16 * gap) or color > 0.22:
-                    continue
-                choices.append((space + 2 * color + 0.02 * gap, tr))
-        if not choices:
-            break
-        link = min(choices, key=lambda pair: pair[0])[1]
-        pending.remove(link)
-        for i, p in link["obs"].items():
-            if subject[i] is None:
-                subject[i] = p
+    link = link_classic if editing == "classic" else link_updated
+    link(primary, tracks, subject, scenes, aspect)
     for i in range(1, count - 1):
         l, p, r = subject[i - 1 : i + 2]
         if not (l and p and r) or scenes[i - 1] != scenes[i + 1]:
@@ -270,7 +311,7 @@ def point_extent(points, aspect, size):
     )
 
 
-def evidence(track, scenes, population, aspect):
+def evidence(track, scenes, population, aspect, *, editing="classic"):
     n = len(track)
     floor = {}
     for scene in set(scenes):
@@ -317,7 +358,7 @@ def evidence(track, scenes, population, aspect):
             for q in around
             if "la" in q["joints"] and "ra" in q["joints"]
             # A missing ankle is sometimes reported twice on the visible foot.
-            and distance(q["joints"]["la"], q["joints"]["ra"], aspect) > 0.04 * size
+            and (editing == "classic" or distance(q["joints"]["la"], q["joints"]["ra"], aspect) > 0.04 * size)
         ]
         foot_spread = max(
             (point_extent([pair[k] for pair in anchors], aspect, size) for k in (0, 1)), default=0
@@ -326,7 +367,7 @@ def evidence(track, scenes, population, aspect):
         # sustained change of support, not just one hand waving during a rest.
         # Compare ankle *positions* irrespective of left/right labels. Pose
         # detectors can swap legs when somebody rests with a hip turned.
-        technical = (
+        technical = editing == "updated" and (
             min(len(left), len(right)) >= 2 and support >= 0.33
             and (spread > 0.075 or foot_spread >= 0.15)
             and ((feet > 0.105 and hands > 0.13)
@@ -367,13 +408,14 @@ def evidence(track, scenes, population, aspect):
                 if not 0 <= i < n or scenes[i] != scenes[edge] or track[i] is not None:
                     break
                 ground[i] = True
-    for i, on_floor in enumerate(ground):
-        if on_floor:
-            action[i] = False
+    if editing == "updated":
+        for i, on_floor in enumerate(ground):
+            if on_floor:
+                action[i] = False
     return action, ground
 
 
-def attempts(action, ground, scenes, track):
+def attempts(action, ground, scenes, track, *, editing="classic"):
     results = []
     for i in range(1, len(track) - 2):
         p = track[i]
@@ -395,27 +437,32 @@ def attempts(action, ground, scenes, track):
             action[k] = False
             if quiet >= 6:
                 break
-    # Short breaks in a continuous ascent are usually setup or missing poses.
-    # Don't let isolated detections extend a rest on either side of the cut.
-    for lo, hi in spans(action, gap=12):
-        # A camera cut, long occlusion, or fall ends an attempt.
-        breaks = [lo] + [i for i in range(lo + 1, hi)
-                         if scenes[i] != scenes[i - 1] or (ground[i] and not ground[i-1])] + [hi]
+    # Classic bridges at most four inactive seconds. Updated treats longer
+    # setups as continuous but splits at touchdowns and checks isolated poses.
+    updated = editing == "updated"
+    for lo, hi in spans(action, gap=12 if updated else 4):
+        breaks = [lo] + [
+            i for i in range(lo + 1, hi)
+            if scenes[i] != scenes[i - 1] or (updated and ground[i] and not ground[i-1])
+        ] + [hi]
         for a, b in zip(breaks, breaks[1:]):
             active = [i for i in range(a, b) if action[i]]
-            active = [i for i in active if any(action[j] for j in range(max(a,i-3), min(b,i+4)) if j != i)]
+            if updated:
+                active = [i for i in active if any(
+                    action[j] for j in range(max(a, i-3), min(b, i+4)) if j != i
+                )]
             if len(active) < 2:
                 continue
             a, b = active[0], active[-1] + 1
-            for _ in range(2):
+            for _ in range(2 if updated else 1):
                 if a and scenes[a - 1] == scenes[a]:
                     a -= 1
-            # Leave room to complete an upper-wall reach, including the
-            # settling/clipping motion after the hips stop. Trim a frame exit.
-            last = track[active[-1]]
-            tail = 4
-            if last and last["xy"][1] < 0.25:
-                tail = 2 if last["box"][1] < 0.035 else 9
+            tail = 2
+            if updated:
+                last = track[active[-1]]
+                tail = 4
+                if last and last["xy"][1] < 0.25:
+                    tail = 2 if last["box"][1] < 0.035 else 9
             end = b
             while end < len(action) and end < b + tail and scenes[end] == scenes[b - 1] and not ground[end]:
                 end += 1
@@ -458,7 +505,7 @@ def pose_distance(p, q, aspect):
     return center, statistics.median(diffs) if len(diffs) >= 2 else 0.4
 
 
-def filter_repeats(ranges, track, scenes, aspect):
+def filter_repeats(ranges, track, scenes, aspect, *, editing="classic"):
     # Compare short runs of ordered poses in the same part of the wall. A new
     # high point, different footwork, or traverse should survive the comparison.
     kept = []
@@ -514,7 +561,7 @@ def filter_repeats(ranges, track, scenes, aspect):
             discard.clear()  # Keep the approach to a successful extension in sequence.
         # A repeat may be shortened but its start, high point and outcome
         # still matter. Don't break up a sequence for a short matched prefix.
-        if discard:
+        if editing == "updated" and discard:
             peak = min(run, key=lambda ip: ip[1]["world"][1])[0]
             discard = {i for i in discard if a+4 <= i < b-5 and abs(i-peak) > 3}
             discard = {i for lo, hi in spans([i in discard for i in range(a,b)])
@@ -526,6 +573,87 @@ def filter_repeats(ranges, track, scenes, aspect):
         for lo, hi in spans([i in discard for i in range(a, b)]):
             removed.append([a + lo, a + hi])
     return kept, removed
+
+
+CLASSIC_ROUTE_WORDS = set(
+    "climb climbing move moves beta route crux hold holds foot feet hand hands finger fingers "
+    "reach reached left right high step heel toe crimp crimping clip draw draws rope belay "
+    "fell fall try tried again send sent stuck figured strong nice scared pumped thanks".split()
+)
+
+
+def classic_conversations(ground, audio, duration):
+    """Keep complete spoken exchanges at ground level; weight route discussion and reactions."""
+    kept = []
+    for lo, hi in spans(ground, gap=4):
+        if hi - lo < 3:
+            continue
+        # Use a little adjacent time to avoid entering an exchange mid-sentence.
+        phrases = [
+            q
+            for q in audio["phrases"]
+            if q["end"] > lo - 1 and q["start"] < hi + 1 and min(q["end"], hi) - max(q["start"], lo) > 0.3
+        ]
+        if phrases:
+            groups = []
+            for q in sorted(phrases, key=lambda q: q["start"]):
+                if not groups or q["start"] - groups[-1][-1]["end"] > 3.8:
+                    groups.append([])
+                groups[-1].append(q)
+            for group in groups:
+                words = re.findall(r"[\w']+", " ".join(q["text"] for q in group).lower())
+                topical = len(CLASSIC_ROUTE_WORDS.intersection(words))
+                reaction = any(
+                    s["laughter"] > 0.3 and group[0]["start"] - 1 < s["start"] < group[-1]["end"] + 1
+                    for s in audio["sounds"]
+                )
+                if not (
+                    topical
+                    and len(words) >= 3
+                    or len(group) >= 2
+                    and len(words) >= 7
+                    or len(words) >= 13
+                    or reaction
+                    and len(words) >= 2
+                ):
+                    continue
+                a = max(0, lo - 2, group[0]["start"] - 1.1)
+                b = min(duration, hi + 2, group[-1]["end"] + 1.25)
+                if b > a:
+                    why = (
+                        "ground conversation with route or reaction cues"
+                        if topical or reaction
+                        else "sustained ground conversation"
+                    )
+                    kept.append((a, b, why))
+            continue
+        # This also covers an installed recognizer missing a quiet exchange.
+        hits = [
+            s
+            for s in audio["sounds"]
+            if lo <= s["start"] < hi and (s["voice"] > 0.52 or s["laughter"] > 0.40)
+        ]
+        groups = []
+        for s in hits:
+            if not groups or s["start"] - groups[-1][-1]["end"] > 2.4:
+                groups.append([])
+            groups[-1].append(s)
+        for group in groups:
+            a, b = group[0]["start"], group[-1]["end"]
+            if (
+                b - a >= 4
+                and len(group) * 0.75 / (b - a) > 0.38
+                or b - a >= 2
+                and any(s["laughter"] > 0.50 for s in group)
+            ):
+                kept.append(
+                    (
+                        max(0, a - 1.0),
+                        min(duration, b + 1.2),
+                        "ground speech and turn-taking cues; review by ear",
+                    )
+                )
+    return kept
 
 
 ROUTE_WORDS = set(
@@ -542,8 +670,10 @@ def meaningful(phrase):
     return bool(REACTIONS.search(text) or (len(words) >= 3 and ROUTE_WORDS.intersection(words)))
 
 
-def conversations(ground, audio, duration):
-    """Require positive dialogue/reaction evidence. Busy rooms can sound like conversation."""
+def conversations(ground, audio, duration, *, editing="classic"):
+    if editing == "classic":
+        return classic_conversations(ground, audio, duration)
+    # Updated requires positive transcript evidence even in a busy room.
     kept = []
     for q in audio["phrases"]:
         lo, hi = max(0, int(q["start"])), min(len(ground), math.ceil(q["end"]))
@@ -625,18 +755,16 @@ def simplify(points, tolerance=0.007):
     return simplify(points[: i + 1], tolerance)[:-1] + simplify(points[i:], tolerance)
 
 
-def plan_edit(source, video, frames, audio, anchor):
-    duration = float(video["duration"])
-    w, h = display_size(video)
-    aspect = w / h
-    tr, sc, pop, identity = track_people(frames, duration, aspect, anchor)
-    act, ground = evidence(tr, sc, pop, aspect)
-    bouts = attempts(act, ground, sc, tr)
-    active, duplicates = filter_repeats(bouts, tr, sc, aspect)
-    speech = conversations(ground, audio, duration)
-    outcomes = landings(tr, sc, ground, active)
-    reactions = [(q["start"], q["end"]) for q in audio["phrases"] if meaningful(q)]
-    reactions += [(q["start"], q["end"]) for q in audio["sounds"] if q["laughter"] >= 0.65]
+def select_cuts(frames, audio, duration, aspect, anchor, editing, reactions):
+    """Choose intervals on the raw timeline before deciding how to frame them."""
+    if editing not in ("classic", "updated"):
+        raise ValueError(f"Unknown editing mode: {editing}")
+    tr, sc, pop, identity = track_people(frames, duration, aspect, anchor, editing=editing)
+    act, ground = evidence(tr, sc, pop, aspect, editing=editing)
+    bouts = attempts(act, ground, sc, tr, editing=editing)
+    active, duplicates = filter_repeats(bouts, tr, sc, aspect, editing=editing)
+    speech = conversations(ground, audio, duration, editing=editing)
+    outcomes = landings(tr, sc, ground, active) if editing == "updated" else []
     # Avoid starting a return in the middle of an audible reaction.
     for j, (a, b) in enumerate(outcomes):
         for lo, hi in reactions:
@@ -648,8 +776,13 @@ def plan_edit(source, video, frames, audio, anchor):
     for a, b in zip(edges, edges[1:]):
         mid = (a + b) / 2
         why = next((r for x, y, r in speech if x <= mid < y), None)
-        if any(x <= mid < y for x, y in active):
-            kind, reason = "climb", "continuous movement, setup and follow-through"
+        if editing == "classic" and why:
+            # Classic keeps the entire exchange, including overlaps with climbing.
+            kind, reason = "ground", why
+        elif any(x <= mid < y for x, y in active):
+            kind = "climb"
+            reason = ("active climbing or an immediate catch" if editing == "classic"
+                      else "continuous movement, setup and follow-through")
         elif any(x <= mid < y for x, y in outcomes):
             kind, reason = "landing", "return to the ground and reaction"
         elif why:
@@ -669,12 +802,23 @@ def plan_edit(source, video, frames, audio, anchor):
         raise ValueError(
             "No climbing movement or ground conversation qualified for an edit. Try a subject anchor if multiple people are visible."
         )
-    # Establish the whole wall just before leaving the floor on a long ascent.
-    for i, (a, b, kind, _) in enumerate(rows):
-        if kind == "climb" and b-a >= 30 and any(ground[int(a):int(a)+3]):
-            rows[i][0] += 3
-            rows.insert(i, [a, a+3, "establish", "show the wall and takeoff"])
-            break
+    if editing == "updated":
+        # Establish the whole wall just before leaving the floor on a long ascent.
+        for i, (a, b, kind, _) in enumerate(rows):
+            if kind == "climb" and b-a >= 30 and any(ground[int(a):int(a)+3]):
+                rows[i][0] += 3
+                rows.insert(i, [a, a+3, "establish", "show the wall and takeoff"])
+                break
+    return rows, tr, identity, duplicates
+
+
+def plan_edit(source, video, frames, audio, anchor, *, editing="classic"):
+    duration = float(video["duration"])
+    w, h = display_size(video)
+    reactions = [(q["start"], q["end"]) for q in audio["phrases"] if meaningful(q)]
+    reactions += [(q["start"], q["end"]) for q in audio["sounds"] if q["laughter"] >= 0.65]
+    rows, tr, identity, duplicates = select_cuts(frames, audio, duration, w/h, anchor, editing, reactions)
+    # Both selectors feed the same stabilized camera and reaction-aware mix.
     shots = []
     for a, b, kind, reason in rows:
         if b - a < 0.25:
@@ -728,6 +872,7 @@ def plan_edit(source, video, frames, audio, anchor):
             dropped.append(dict(start=round(a, 4), end=round(b, 4), reason=reason))
     return {
         "schema": "climbing-raw-v1",
+        "editing": editing,
         "source": str(source.resolve()),
         "source_bytes": source.stat().st_size,
         "duration": duration,
@@ -747,7 +892,7 @@ def display_size(video):
     return w, h
 
 
-def analyze(source, streams, work, anchor, language):
+def analyze(source, streams, work, anchor, language, *, editing="classic"):
     swift = shutil.which("swiftc")
     if sys.platform != "darwin" or not swift:
         raise ValueError(
@@ -807,7 +952,7 @@ def analyze(source, streams, work, anchor, language):
         vision.result()
         speech.result()
     video = next(s for s in streams if s["codec_type"] == "video")
-    return plan_edit(source, video, json.loads(poses.read_text()), json.loads(sound.read_text()), anchor)
+    return plan_edit(source, video, json.loads(poses.read_text()), json.loads(sound.read_text()), anchor, editing=editing)
 
 
 def parse_anchor(value):
@@ -1147,8 +1292,9 @@ def raw_workflow(args, music, grade):
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".raw-climb-") as folder:
         work = Path(folder)
         if not supplied:
-            print("Analyzing people, movement and on-device audio…", flush=True)
-            plan = analyze(source, streams, work, parse_anchor(args.subject), args.language)
+            editing = args.editing or "classic"
+            print(f"Analyzing with {editing} cuts and stabilized framing…", flush=True)
+            plan = analyze(source, streams, work, parse_anchor(args.subject), args.language, editing=editing)
         validate(plan, source, video)
         if not supplied:
             draft = work / "plan.json"

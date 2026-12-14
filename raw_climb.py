@@ -92,7 +92,10 @@ def track_people(frames, duration, aspect, anchor):
                 jump = distance(prev["world"], p["world"], aspect) / size
                 color = shirt_difference(prev["shirt"], p["shirt"])
                 scale = abs(math.log(p["size"] / prev["size"]))
-                if jump > min(3.3, 1.35 + 0.23 * dt) or (color > 0.40 and jump > 0.50):
+                # A very large foreground detection must not make a jump to the floor
+                # look small in units of body length.
+                if (scale > math.log(1.95) or jump > min(2.3, 1.25 + 0.19 * dt)
+                        or (color > 0.35 and jump > 0.50)):
                     continue
                 cost = jump + 1.75 * color + 0.30 * scale + 0.055 * min(12, dt - 1)
                 pairs.append((cost, k, n))
@@ -142,33 +145,46 @@ def track_people(frames, duration, aspect, anchor):
     subject = [None] * count
     for t, p in primary["obs"].items():
         subject[t] = p
-    # Reacquire the selected climber after occlusion, without following a simultaneous belayer.
-    for tr in sorted((tr for tr in tracks if tr is not primary), key=lambda q: -q["rank"]):
-        obs = tr["obs"]
-        if sum(subject[i] is not None for i in obs) > 0.12 * len(obs):
-            continue
-        color = shirt_difference(primary["color"], tr["color"])
-        if color > 0.19 or min(tr["rank"], len(obs)) < 2:
-            continue
-        same_scene = any(subject[i] is not None and scenes[i] == tr["scene"] for i in range(count))
-        if same_scene:
-            lo, hi = min(obs), max(obs)
-            ends = [
-                (abs(j - i), distance(subject[j]["xy"], obs[i]["xy"], aspect), obs[i]["size"])
-                for i in (lo, hi)
-                for j in range(max(0, i - 45), min(count, i + 46))
-                if subject[j] is not None and scenes[j] == tr["scene"]
-            ]
-            if ends:
-                gap, dist, size = min(ends)
-                limit = max(0.10, size * (1.1 + 0.12 * gap))
-                if color < 0.14 and len(obs) >= 8 and gap <= 4:
-                    limit = max(limit, 0.48)  # A rope catch can move several body lengths in one sample.
-                if dist > limit:
-                    continue
-            elif color > 0.12:
+    # Extend from a connected endpoint first. Reconsider later fragments after
+    # each link (e.g. upper wall -> partial occlusion -> return from above).
+    pending = [tr for tr in tracks if tr is not primary]
+    while pending:
+        choices = []
+        for tr in pending:
+            obs = tr["obs"]
+            if sum(subject[i] is not None for i in obs) > 0.12 * len(obs):
                 continue
-        for i, p in obs.items():
+            known = [j for j, p in enumerate(subject) if p and scenes[j] == tr["scene"]]
+            if not known:
+                # A new camera angle requires appearance and actual climbing evidence.
+                if (shirt_difference(primary["color"], tr["color"]) < 0.13 and
+                        tr["rank"] >= 4 and any(high_hand(p) for p in obs.values())):
+                    choices.append((5, tr))
+                continue
+            for i in (min(obs), max(obs)):
+                j = min(known, key=lambda k: abs(k-i))
+                gap, p, q = abs(i-j), obs[i], subject[j]
+                scale = min(p["size"], q["size"])
+                if max(p["size"], q["size"]) > 1.95 * scale:
+                    continue
+                space = distance(p["world"], q["world"], aspect) / scale
+                # Use clothes near the join. Across a long shot the lighting,
+                # body angle and visible part of the shirt can change markedly.
+                colors = [o["shirt"] for t, o in obs.items() if abs(t-i) <= 7 and o["shirt"]]
+                color = shirt_difference(primary["color"], list(map(statistics.median, zip(*colors))))
+                if gap > 18:
+                    # After a long absence only accept a close upper-wall return.
+                    # A similar shirt alone is never a link to a person on the ground.
+                    if max(p["xy"][1], q["xy"][1]) > 0.62 or space > 1.55 or color > 0.14:
+                        continue
+                elif space > min(2.35, 1.25 + 0.16 * gap) or color > 0.22:
+                    continue
+                choices.append((space + 2 * color + 0.02 * gap, tr))
+        if not choices:
+            break
+        link = min(choices, key=lambda pair: pair[0])[1]
+        pending.remove(link)
+        for i, p in link["obs"].items():
             if subject[i] is None:
                 subject[i] = p
     for i in range(1, count - 1):
@@ -235,7 +251,7 @@ def limb_motion(left, right, keys, size, aspect):
     delta = []
     for key in keys:
         old, new = relative_poses(left, key), relative_poses(right, key)
-        if len(old) >= min(2, len(left)) and len(new) >= min(2, len(right)):
+        if old and new and len(old) >= min(2, len(left)) and len(new) >= min(2, len(right)):
             old = tuple(map(statistics.median, zip(*old)))
             new = tuple(map(statistics.median, zip(*new)))
             delta.append(distance(old, new, aspect) / size)
@@ -300,11 +316,24 @@ def evidence(track, scenes, population, aspect):
             )
             for q in around
             if "la" in q["joints"] and "ra" in q["joints"]
+            # A missing ankle is sometimes reported twice on the visible foot.
+            and distance(q["joints"]["la"], q["joints"]["ra"], aspect) > 0.04 * size
         ]
         foot_spread = max(
             (point_extent([pair[k] for pair in anchors], aspect, size) for k in (0, 1)), default=0
         )
-        stable = spread < 0.13 and (foot_spread < 0.24 or spread < 0.06)
+        # Technical sequences can leave the hips almost still. Look for a
+        # sustained change of support, not just one hand waving during a rest.
+        # Compare ankle *positions* irrespective of left/right labels. Pose
+        # detectors can swap legs when somebody rests with a hip turned.
+        technical = (
+            min(len(left), len(right)) >= 2 and support >= 0.33
+            and (spread > 0.075 or foot_spread >= 0.15)
+            and ((feet > 0.105 and hands > 0.13)
+                 or (foot_spread > 0.18 and feet > 0.15)
+                 or (hands > 0.20 and slide > 0.055))
+        )
+        stable = spread < 0.13 and (foot_spread < 0.24 or spread < 0.06) and not technical
         loose_descent = rise < -0.25 and slide < max(0.14, -rise * 0.43) and feet < max(0.32, -rise * 0.8)
         falling = rise < -0.65
         if p["xy"][1] < 0.075 and spread * size < 0.018:
@@ -318,7 +347,8 @@ def evidence(track, scenes, population, aspect):
                 loose_descent = True
         if not ground[i] and not falling and not stable and not loose_descent:
             action[i] = (
-                rise > 0.12
+                technical
+                or rise > 0.12
                 and support > 0.22
                 or slide > 0.15
                 and (support > 0.24 or feet > 0.15)
@@ -337,6 +367,9 @@ def evidence(track, scenes, population, aspect):
                 if not 0 <= i < n or scenes[i] != scenes[edge] or track[i] is not None:
                     break
                 ground[i] = True
+    for i, on_floor in enumerate(ground):
+        if on_floor:
+            action[i] = False
     return action, ground
 
 
@@ -362,20 +395,55 @@ def attempts(action, ground, scenes, track):
             action[k] = False
             if quiet >= 6:
                 break
-    for lo, hi in spans(action, gap=4):
+    # Short breaks in a continuous ascent are usually setup or missing poses.
+    # Don't let isolated detections extend a rest on either side of the cut.
+    for lo, hi in spans(action, gap=12):
         # A camera cut, long occlusion, or fall ends an attempt.
-        breaks = [lo] + [i for i in range(lo + 1, hi) if scenes[i] != scenes[i - 1]] + [hi]
+        breaks = [lo] + [i for i in range(lo + 1, hi)
+                         if scenes[i] != scenes[i - 1] or (ground[i] and not ground[i-1])] + [hi]
         for a, b in zip(breaks, breaks[1:]):
             active = [i for i in range(a, b) if action[i]]
+            active = [i for i in active if any(action[j] for j in range(max(a,i-3), min(b,i+4)) if j != i)]
             if len(active) < 2:
                 continue
             a, b = active[0], active[-1] + 1
-            a = max(0, a - 1) if a and scenes[a - 1] == scenes[a] else a
+            for _ in range(2):
+                if a and scenes[a - 1] == scenes[a]:
+                    a -= 1
+            # Leave room to complete an upper-wall reach, including the
+            # settling/clipping motion after the hips stop. Trim a frame exit.
+            last = track[active[-1]]
+            tail = 4
+            if last and last["xy"][1] < 0.25:
+                tail = 2 if last["box"][1] < 0.035 else 9
             end = b
-            while end < len(action) and end < b + 2 and scenes[end] == scenes[b - 1] and not ground[end]:
+            while end < len(action) and end < b + tail and scenes[end] == scenes[b - 1] and not ground[end]:
                 end += 1
             results.append([a, end])
     return results
+
+
+def landings(track, scenes, ground, active):
+    """Keep the last few seconds of a descent plus touchdown, once per return."""
+    ends = []
+    for i, on_floor in enumerate(ground):
+        if not on_floor or not i or ground[i-1] or not track[i]:
+            continue
+        scene = scenes[i]
+        above = pose_window(track, scenes, scene, i-8, i)
+        if not above or not any(a < i and scenes[a] == scene for a, b in active):
+            continue
+        p = track[i]
+        drop = p["world"][1] - min(q["world"][1] for q in above)
+        if drop < 0.65 * p["size"]:
+            continue
+        a, b = i, i+1
+        while a > max(0, i-6) and scenes[a-1] == scene and not ground[a-1]:
+            a -= 1
+        while b < min(len(track), i+4) and scenes[b] == scene and ground[b]:
+            b += 1
+        ends.append((a, b))
+    return ends
 
 
 def pose_distance(p, q, aspect):
@@ -444,6 +512,13 @@ def filter_repeats(ranges, track, scenes, aspect):
         new_high = min(p["world"][1] for _, p in run)
         if start_y - end_y > 0.65 * scale and new_high < old_high - 0.17 * scale:
             discard.clear()  # Keep the approach to a successful extension in sequence.
+        # A repeat may be shortened but its start, high point and outcome
+        # still matter. Don't break up a sequence for a short matched prefix.
+        if discard:
+            peak = min(run, key=lambda ip: ip[1]["world"][1])[0]
+            discard = {i for i in discard if a+4 <= i < b-5 and abs(i-peak) > 3}
+            discard = {i for lo, hi in spans([i in discard for i in range(a,b)])
+                       if hi-lo >= 12 for i in range(a+lo, a+hi)}
         for lo, hi in spans([i not in discard for i in range(a, b)]):
             if hi - lo >= 3:
                 kept.append([a + lo, a + hi])
@@ -454,120 +529,85 @@ def filter_repeats(ranges, track, scenes, aspect):
 
 
 ROUTE_WORDS = set(
-    "climb climbing move moves beta route crux hold holds foot feet hand hands finger fingers "
-    "reach reached left right high step heel toe crimp crimping clip draw draws rope belay "
-    "fell fall try tried again send sent stuck figured strong nice scared pumped thanks".split()
+    "climb climbing beta route crux hold holds heel toe footwork crimp crimping clip "
+    "quickdraw rope belay fell fall send sent pumped".split()
 )
+REACTIONS = re.compile(r"\b(nice|awesome|amazing|strong|let.s go|come on|good job|you got (it|this)|oh yeah)\b")
+
+
+def meaningful(phrase):
+    text = re.sub(r"[^\w' ]+", " ", phrase["text"].lower())
+    text = " ".join(text.split())
+    words = text.split()
+    return bool(REACTIONS.search(text) or (len(words) >= 3 and ROUTE_WORDS.intersection(words)))
 
 
 def conversations(ground, audio, duration):
-    """Keep complete spoken exchanges at ground level; weight route discussion and reactions."""
+    """Require positive dialogue/reaction evidence. Busy rooms can sound like conversation."""
     kept = []
-    for lo, hi in spans(ground, gap=4):
-        if hi - lo < 3:
+    for q in audio["phrases"]:
+        lo, hi = max(0, int(q["start"])), min(len(ground), math.ceil(q["end"]))
+        if not meaningful(q) or not any(ground[lo:hi]):
             continue
-        # Use a little adjacent time to avoid entering an exchange mid-sentence.
-        phrases = [
-            q
-            for q in audio["phrases"]
-            if q["end"] > lo - 1 and q["start"] < hi + 1 and min(q["end"], hi) - max(q["start"], lo) > 0.3
-        ]
-        if phrases:
-            groups = []
-            for q in sorted(phrases, key=lambda q: q["start"]):
-                if not groups or q["start"] - groups[-1][-1]["end"] > 3.8:
-                    groups.append([])
-                groups[-1].append(q)
-            for group in groups:
-                words = re.findall(r"[\w']+", " ".join(q["text"] for q in group).lower())
-                topical = len(ROUTE_WORDS.intersection(words))
-                reaction = any(
-                    s["laughter"] > 0.3 and group[0]["start"] - 1 < s["start"] < group[-1]["end"] + 1
-                    for s in audio["sounds"]
-                )
-                if not (
-                    topical
-                    and len(words) >= 3
-                    or len(group) >= 2
-                    and len(words) >= 7
-                    or len(words) >= 13
-                    or reaction
-                    and len(words) >= 2
-                ):
-                    continue
-                a = max(0, lo - 2, group[0]["start"] - 1.1)
-                b = min(duration, hi + 2, group[-1]["end"] + 1.25)
-                if b > a:
-                    why = (
-                        "ground conversation with route or reaction cues"
-                        if topical or reaction
-                        else "sustained ground conversation"
-                    )
-                    kept.append((a, b, why))
-            continue
-        # This also covers an installed recognizer missing a quiet exchange.
-        hits = [
-            s
-            for s in audio["sounds"]
-            if lo <= s["start"] < hi and (s["voice"] > 0.52 or s["laughter"] > 0.40)
-        ]
-        groups = []
-        for s in hits:
-            if not groups or s["start"] - groups[-1][-1]["end"] > 2.4:
-                groups.append([])
-            groups[-1].append(s)
-        for group in groups:
-            a, b = group[0]["start"], group[-1]["end"]
-            if (
-                b - a >= 4
-                and len(group) * 0.75 / (b - a) > 0.38
-                or b - a >= 2
-                and any(s["laughter"] > 0.50 for s in group)
-            ):
-                kept.append(
-                    (
-                        max(0, a - 1.0),
-                        min(duration, b + 1.2),
-                        "ground speech and turn-taking cues; review by ear",
-                    )
-                )
+        a, b = max(0, q["start"]-0.65), min(duration, q["end"]+0.85)
+        kept.append((a, b, "route discussion or reaction"))
     return kept
 
 
-def framing(track, a, b):
-    """Size the window for the whole shot, then ease its center along the climber's path."""
-    samples = [(i, p) for i in range(max(0, int(a)), min(len(track), math.ceil(b))) if (p := track[i])]
-    if not samples or len(samples) / max(1, b - a) < 0.60:
-        return 1.0, [[0, 0.5, 0.5]], "wide (uncertain track)"
+def framing(track, a, b, *, landing=False):
+    """Park the camera while the body fits. Pan only to protect the margins."""
+    samples = [(i, track[i]) for i in range(int(a), min(len(track), math.ceil(b))) if track[i]]
+    wide = 1.0, [[0, 0.5, 0.5]], "wide (uncertain track)"
+    if not samples or len(samples) < (b-a) * 0.60:
+        return wide
+    gaps = [k-j for (j,_), (k,_) in zip(samples, samples[1:])]
+    if max([samples[0][0]-a, b-samples[-1][0], *gaps]) > 7:
+        return wide
+
+    boxes = [(i, [clamp(x, 0, 1) for x in p["box"]]) for i, p in samples]
     size = statistics.median(p["size"] for _, p in samples)
-    fraction = clamp(size / 0.42, 0.35, 1.0)
-    positions = []
-    times = [a + i * (b - a) / max(1, math.ceil((b - a) / 2)) for i in range(math.ceil((b - a) / 2) + 1)]
-    for t in times:
-        nearby = [(i, p) for i, p in samples if abs(i - t) <= 3.6]
-        if not nearby:
-            # During an extended gap a tight interpolated pan can lock onto the wrong person.
-            return 1.0, [[0, 0.5, 0.5]], "wide (subject occluded)"
-        boxes = [p["box"] for _, p in nearby]
-        l = max(0, min(v[0] for v in boxes))
-        r = min(1, max(v[2] for v in boxes))
-        top = max(0, min(v[1] for v in boxes))
-        bottom = min(1, max(v[3] for v in boxes))
-        fraction = max(fraction, min(1, 1.18 * max(r - l, bottom - top)))
-        w = [math.exp(-0.5 * ((i - t) / 1.7) ** 2) * max(0.2, p["quality"]) for i, p in nearby]
-        x = sum(v * ((p["box"][0] + p["box"][2]) / 2) for v, (_, p) in zip(w, nearby)) / sum(w)
-        y = sum(
-            v * ((p["box"][1] + p["box"][3]) / 2 - 0.035 * size) for v, (_, p) in zip(w, nearby)
-        ) / sum(w)
-        positions.append((t - a, x, y, l, r, top, bottom))
-    fraction = min(1, math.ceil(fraction * 1000) / 1000)
-    keys = []
-    for t, x, y, l, r, top, bottom in positions:
+    travel = max(p["xy"][1] for _, p in samples) - min(p["xy"][1] for _, p in samples)
+    # Include route context on longer pitches. Use one focal length per shot.
+    fraction = max(0.5 + min(0.16, travel * 0.24), size / 0.245, 0.76 if landing else 0)
+    fraction = max(fraction, max(1.22 * (v[j+2] - v[j]) for _, v in boxes for j in (0, 1)))
+    while fraction < 1:
+        fraction = min(1, math.ceil(fraction*1000)/1000)
         half = fraction / 2
-        x = clamp(clamp(x, r - half, l + half), half, 1 - half)
-        y = clamp(clamp(y, bottom - half, top + half), half, 1 - half)
-        keys.append([round(t, 3), round(x, 5), round(y, 5)])
-    return fraction, simplify(keys), "tracked"
+        path = []
+        for j in (0, 1):
+            # If a single framing fits the whole shot, lock that axis.
+            start = min(v[j] for _, v in boxes)
+            stop = max(v[j+2] for _, v in boxes)
+            center = clamp((start+stop)/2, half, 1-half)
+            # Leave space above the hands for the next hold.
+            margin = fraction * (0.23 if j and travel > 0.45 else 0.12)
+            axis = []
+            for i, v in boxes:
+                lo = clamp(v[j+2]+margin-half, half, 1-half)
+                hi = clamp(v[j]-margin+half, half, 1-half)
+                center = clamp(center, lo, hi) if lo <= hi else (lo+hi)/2
+                axis.append(center)
+            path.append(axis)
+        # A symmetric low-pass filter anticipates movement without chasing
+        # every shift of weight. Widen if the smoothed path would clip a limb.
+        points = []
+        safe = True
+        for k, (i, v) in enumerate(boxes):
+            window = range(max(0, k-8), min(len(boxes), k+9))
+            weights = [math.exp(-0.5*((boxes[m][0]-i)/2.8)**2) for m in window]
+            xy = [sum(axis[m]*w for m,w in zip(window, weights))/sum(weights) for axis in path]
+            if any(x-half > v[j]+1e-6 or x+half < v[j+2]-1e-6 for j,x in enumerate(xy)):
+                safe = False
+                break
+            points.append([max(0, i-a), *[round(x, 6) for x in xy]])
+        if safe:
+            points[0][0] = 0
+            keys = simplify(points, tolerance=0.0005)
+            if len({tuple(row[1:]) for row in keys}) == 1:
+                return fraction, keys[:1], "locked"
+            return fraction, keys, "smooth pan"
+        fraction += 0.04
+    return 1.0, [[0, 0.5, 0.5]], "wide (movement exceeds margins)"
 
 
 def simplify(points, tolerance=0.007):
@@ -594,16 +634,28 @@ def plan_edit(source, video, frames, audio, anchor):
     bouts = attempts(act, ground, sc, tr)
     active, duplicates = filter_repeats(bouts, tr, sc, aspect)
     speech = conversations(ground, audio, duration)
-    # Dialogue owns its complete phrase at boundaries. Keep the ground view wide.
-    edges = sorted({max(0, min(duration, float(t))) for a, b, *_ in active + speech for t in (a, b)})
+    outcomes = landings(tr, sc, ground, active)
+    reactions = [(q["start"], q["end"]) for q in audio["phrases"] if meaningful(q)]
+    reactions += [(q["start"], q["end"]) for q in audio["sounds"] if q["laughter"] >= 0.65]
+    # Avoid starting a return in the middle of an audible reaction.
+    for j, (a, b) in enumerate(outcomes):
+        for lo, hi in reactions:
+            if a-2 <= lo < a < hi and sc[int(lo)] == sc[a]:
+                outcomes[j] = (max(0, lo-0.35), b)
+                break
+    edges = sorted({max(0, min(duration, float(t))) for a, b, *_ in active + speech + outcomes for t in (a, b)})
     rows = []
     for a, b in zip(edges, edges[1:]):
         mid = (a + b) / 2
         why = next((r for x, y, r in speech if x <= mid < y), None)
-        kind = "ground" if why else "climb"
-        if not why and not any(x <= mid < y for x, y in active):
+        if any(x <= mid < y for x, y in active):
+            kind, reason = "climb", "continuous movement, setup and follow-through"
+        elif any(x <= mid < y for x, y in outcomes):
+            kind, reason = "landing", "return to the ground and reaction"
+        elif why:
+            kind, reason = "ground", why
+        else:
             continue
-        reason = why or "active climbing or an immediate catch"
         if (
             rows
             and rows[-1][2] == kind
@@ -617,11 +669,20 @@ def plan_edit(source, video, frames, audio, anchor):
         raise ValueError(
             "No climbing movement or ground conversation qualified for an edit. Try a subject anchor if multiple people are visible."
         )
+    # Establish the whole wall just before leaving the floor on a long ascent.
+    for i, (a, b, kind, _) in enumerate(rows):
+        if kind == "climb" and b-a >= 30 and any(ground[int(a):int(a)+3]):
+            rows[i][0] += 3
+            rows.insert(i, [a, a+3, "establish", "show the wall and takeoff"])
+            break
     shots = []
     for a, b, kind, reason in rows:
         if b - a < 0.25:
             continue
-        fraction, keys, mode = framing(tr, a, b) if kind == "climb" else (1.0, [[0, 0.5, 0.5]], "wide")
+        if kind in ("climb", "landing"):
+            fraction, keys, mode = framing(tr, a, b, landing=kind == "landing")
+        else:
+            fraction, keys, mode = 1.0, [[0, 0.5, 0.5]], "wide"
         shots.append(
             dict(
                 start=round(a, 4),
@@ -633,6 +694,10 @@ def plan_edit(source, video, frames, audio, anchor):
                 centers=keys,
             )
         )
+        highlights = [[round(max(a, x), 3), round(min(b, y), 3)]
+                      for x, y in sorted(reactions) if min(b, y) > max(a, x)]
+        if highlights:
+            shots[-1]["reactions"] = highlights
         if kind == "ground" and audio["phrases"]:
             shots[-1]["transcript"] = [
                 {"start": p["start"], "end": p["end"], "text": p["text"]}
@@ -764,16 +829,32 @@ def parse_anchor(value):
         ) from None
 
 
-def camera_expression(keys, axis):
-    # Smoothstep has zero pan velocity at each change of direction.
-    terms = [f"{keys[0][axis]:.6f}"]
-    for start, end in zip(keys, keys[1:]):
-        delta = end[axis] - start[axis]
-        if abs(delta) < 1e-6:
-            continue
-        u = f"clip((t-{start[0]:.6f})/{end[0] - start[0]:.6f},0,1)"
-        terms.append(f"({delta:.6f})*({u})*({u})*(3-2*({u}))")
-    return "+".join(terms)
+def camera_path(keys, frames, rate, fraction):
+    """Sample monotone cubic Hermite curves. Velocity carries across keyframes."""
+    slopes = [[0.0, 0.0] for _ in keys]
+    for k in range(1, len(keys)-1):
+        a, b, c = keys[k-1:k+2]
+        for j in (1, 2):
+            left = (b[j]-a[j]) / (b[0]-a[0])
+            right = (c[j]-b[j]) / (c[0]-b[0])
+            if left * right > 0:
+                slopes[k][j-1] = 2 * left * right / (left + right)
+    path = []
+    k = 0
+    half = fraction/2
+    for frame in range(frames):
+        t = frame/rate
+        while k+1 < len(keys) and t >= keys[k+1][0]:
+            k += 1
+        xy = keys[k][1:]
+        if k+1 < len(keys):
+            a, b = keys[k:k+2]
+            dt = b[0]-a[0]
+            u = (t-a[0])/dt
+            xy = [a[j+1] + (b[j+1]-a[j+1])*u*u*(3-2*u)
+                  + dt*u*(1-u)*((1-u)*slopes[k][j]-u*slopes[k+1][j]) for j in (0, 1)]
+        path.append([clamp(x, half, 1-half) for x in xy])
+    return path
 
 
 def validate(plan, source, video):
@@ -801,7 +882,73 @@ def validate(plan, source, video):
             prev = t
 
 
-def render_plan(source, plan, streams, work, output, grade, denoise=True):
+def render_chunk(command, source, shot, frames, rate, width, height, work):
+    """Stream subpixel pans to the encoder. Locked shots need no extra decoder."""
+    if not needs_pan(shot):
+        subprocess.run(command, check=True)
+        return
+    exe = work / "smooth-pan"
+    if not exe.exists():
+        if sys.platform != "darwin" or not shutil.which("swiftc"):
+            raise ValueError("Moving crops require macOS and the Swift compiler.")
+        subprocess.run(["swiftc", "-O", "-suppress-warnings",
+                        str(Path(__file__).with_name("SmoothPan.swift")), "-o", str(exe)], check=True)
+    spec = work / "pan.json"
+    fraction = shot["crop_fraction"]
+    spec.write_text(json.dumps(dict(
+        start=shot["start"], rate=rate, width=width, height=height, fraction=fraction,
+        centers=camera_path(shot["centers"], frames, rate, fraction),
+    )))
+    with subprocess.Popen([str(exe), str(source), str(spec)], stdout=subprocess.PIPE) as camera:
+        try:
+            subprocess.run(command, stdin=camera.stdout, check=True)
+        finally:
+            camera.stdout.close()
+        if camera.wait():
+            raise RuntimeError("Could not finish the subpixel pan.")
+
+
+def needs_pan(shot):
+    return shot["crop_fraction"] < 1 and len({tuple(row[1:]) for row in shot["centers"]}) > 1
+
+
+def camera_levels(shots, rate, with_music):
+    """Attenuate gym ambience. Briefly restore a little more sound for reactions."""
+    bed = 0.16 if with_music else 0.40
+    intervals = []
+    elapsed = 0
+    for shot in shots:
+        frames = max(1, round((shot["end"] - shot["start"]) * rate))
+        highlights = shot.get("reactions", [])
+        peak = 0.43 if with_music else 0.68
+        if shot["kind"] == "ground":
+            highlights = [[shot["start"], shot["end"]]]
+            peak = 0.85
+        for start, end in sorted(highlights):
+            lo = elapsed / rate + max(0, start - shot["start"])
+            hi = elapsed / rate + min(frames / rate, end - shot["start"])
+            if hi <= lo:
+                continue
+            # Overlapping sound windows should create a single gentle swell.
+            if intervals and intervals[-1][1] + 0.6 >= lo and intervals[-1][2] == peak:
+                intervals[-1][1] = max(hi, intervals[-1][1])
+            else:
+                intervals.append([lo, hi, peak])
+        elapsed += frames
+
+    # A balanced expression also works on long movies with many exchanges.
+    gains = [f"{bed:.3f}"]
+    for lo, hi, peak in intervals:
+        env = f"clip(min((t-{lo:.4f}+0.55)/0.48,({hi:.4f}+1.1-t)/1.0),0,1)"
+        gains.append(f"{peak}*{env}")
+    while len(gains) > 1:
+        gains = [f"max({a},{b})" for a, b in zip(gains[::2], gains[1::2])] + (
+            gains[-1:] if len(gains) % 2 else []
+        )
+    return f"volume='{gains[0]}':eval=frame"
+
+
+def render_plan(source, plan, streams, work, output, grade, denoise=True, with_music=False):
     ff = binary("ffmpeg")
     video = next(s for s in streams if s["codec_type"] == "video")
     w, h = display_size(video)
@@ -820,20 +967,27 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True):
         audio_samples = round((total_frames + frames) * 48000 / rate) - round(total_frames * 48000 / rate)
         chunk = work / f"shot-{i:04}.mov"
         command = [ff, "-hide_banner", "-nostdin", "-loglevel", "error", "-n"]
-        if "h264_videotoolbox" in encoder:
+        moving = needs_pan(s)
+        if moving:
+            command += ["-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", f"{out_w}x{out_h}",
+                        "-framerate", str(rate), "-i", "pipe:0"]
+        elif "h264_videotoolbox" in encoder:
             command += ["-hwaccel", "auto"]
-        command += ["-ss", f"{start:.7f}", "-t", f"{end - start:.7f}", "-i", str(source)]
+        if not moving or has_audio:
+            command += ["-ss", f"{start:.7f}", "-t", f"{end - start:.7f}", "-i", str(source)]
         if not has_audio:
             command += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
-        vf = [f"fps={rate}:start_time=0"]
+        vf = ["format=yuv420p"] if moving else [f"fps={rate}:start_time=0"]
         frac = s["crop_fraction"]
-        if frac < 0.9999:
-            cw = max(2, 2 * round(w * frac / 2))
-            ch = max(2, 2 * round(h * frac / 2))
-            cx = camera_expression(s["centers"], 1)
-            cy = camera_expression(s["centers"], 2)
-            vf.append(f"crop={cw}:{ch}:x='clip(iw*({cx})-ow/2,0,iw-ow)':y='clip(ih*({cy})-oh/2,0,ih-oh)'")
-        vf += [f"scale={out_w}:{out_h}:flags=lanczos", "setsar=1"]
+        if not moving:
+            if frac < 1:
+                cw = max(2, 2 * round(w * frac / 2))
+                ch = max(2, 2 * round(h * frac / 2))
+                _, cx, cy = s["centers"][0]
+                x = clamp(2*round((w*cx-cw/2)/2), 0, w-cw)
+                y = clamp(2*round((h*cy-ch/2)/2), 0, h-ch)
+                vf.append(f"crop={cw}:{ch}:{x}:{y}")
+            vf += [f"scale={out_w}:{out_h}:flags=lanczos", "setsar=1"]
         if grade:
             vf.append(grade_filter(video))
         vf += [
@@ -843,16 +997,17 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True):
             "setpts=N",
         ]
         af = ["aresample=48000", "apad", f"atrim=end_sample={audio_samples}", "asetpts=N/SR/TB"]
-        fade = min(192, audio_samples // 2)
-        if i:
+        # Leave continuous camera audio intact across framing changes.
+        fade = min(16800 if s["kind"] == "landing" else 5760, audio_samples // 2)
+        if not i or start - plan["shots"][i-1]["end"] > 0.001:
             af.append(f"afade=t=in:ss=0:ns={fade}")
-        if i < len(plan["shots"]) - 1:
+        if i+1 == len(plan["shots"]) or plan["shots"][i+1]["start"] - end > 0.001:
             af.append(f"afade=t=out:ss={audio_samples - fade}:ns={fade}")
         command += [
             "-map",
             "0:v:0",
             "-map",
-            "0:a:0" if has_audio else "1:a:0",
+            "1:a:0" if moving or not has_audio else "0:a:0",
             "-vf",
             ",".join(vf),
             "-af",
@@ -879,7 +1034,7 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True):
             str(chunk),
         ]
         print(f"Rendering {i + 1}/{len(plan['shots'])}: {start:.1f}–{end:.1f}s ({s['kind']})", flush=True)
-        subprocess.run(command, check=True)
+        render_chunk(command, source, s, frames, rate, out_w, out_h, work)
         tracks = probe(chunk)
         if int(tracks[0]["nb_frames"]) != frames:
             raise RuntimeError(f"Incomplete picture in shot {i + 1}.")
@@ -928,6 +1083,8 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True):
             inputs += cleaned
             audio_track = "1:a:0"
             af = f"atrim=end_sample={samples},asetpts=N/SR/TB"
+    if has_audio:
+        af += "," + camera_levels(plan["shots"], rate, with_music)
     subprocess.run(
         inputs
         + [
@@ -1001,10 +1158,11 @@ def raw_workflow(args, music, grade):
         if args.plan_only:
             return
         picture = work / "edit.mp4"
-        count, duration = render_plan(source, plan, streams, work, picture, grade, args.denoise)
+        count, duration = render_plan(source, plan, streams, work, picture, grade,
+                                      args.denoise, with_music=bool(music))
         if music:
             mixed = work / "mixed.mp4"
-            mix_music(picture, music, mixed)
+            mix_music(picture, music, mixed, music_lufs=-20)
             picture = mixed
         tracks = probe(picture)
         v = next(s for s in tracks if s["codec_type"] == "video")

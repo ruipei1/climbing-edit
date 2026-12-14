@@ -189,7 +189,7 @@ def fit_music(decoded, fitted, target):
     return fitted
 
 
-def mix_music(movie, music, output):
+def mix_music(movie, music, output, *, music_lufs=-24):
     ffmpeg = binary("ffmpeg")
     streams = probe(movie)
     if not any(s["codec_type"] == "audio" for s in streams):
@@ -207,7 +207,7 @@ def mix_music(movie, music, output):
     if not levels or float(levels[-1]) <= -70:
         raise SystemExit("The music file needs an audible audio track.")
     score = fit_music(decoded, output.parent / "fitted-music.wav", samples)
-    gain = min(24, -24 - float(levels[-1]))
+    gain = min(24, music_lufs - float(levels[-1]))
     fade_in, fade_out = min(1.0, duration / 4), min(2.5, duration / 3)
     stereo = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=N/SR/TB"
     filters = [

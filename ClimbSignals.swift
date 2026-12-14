@@ -120,7 +120,7 @@ let joints: [(String, VNHumanBodyPoseObservation.JointName)] = [
   ("lh", .leftHip), ("rh", .rightHip), ("lk", .leftKnee), ("rk", .rightKnee),
   ("la", .leftAnkle), ("ra", .rightAnkle),
 ]
-func detect(_ image: CGImage, pixels: Pixels) throws -> [Person] {
+func detect(_ image: CGImage, pixels: Pixels, focus: [CGRect]) throws -> [Person] {
   let width = Double(image.width)
   let height = Double(image.height)
   let full = CGRect(x: 0, y: 0, width: width, height: height)
@@ -133,6 +133,9 @@ func detect(_ image: CGImage, pixels: Pixels) throws -> [Person] {
         ? CGRect(x: 0, y: start * height, width: width, height: 0.44 * height)
         : CGRect(x: start * width, y: 0, width: 0.44 * width, height: height))
   }
+  // Give small climbers a second pass at a scale where hands and feet are visible.
+  // The search follows the previous upper-wall detections, never floor activity.
+  regions += focus
   var candidates = [Person]()
   for region in regions {
     let rect = region.integral.intersection(full)
@@ -176,6 +179,34 @@ func detect(_ image: CGImage, pixels: Pixels) throws -> [Person] {
   }
   return unique
 }
+
+struct SearchWindow {
+  let rect: CGRect
+  let time: Double
+}
+
+func updateSearch(_ previous: [SearchWindow], _ people: [Person], _ image: CGImage, _ now: Double)
+  -> [SearchWindow] {
+  let w = Double(image.width), h = Double(image.height)
+  var windows = [SearchWindow]()
+  for p in people {
+    guard let hip = p.joints["root"], hip[1] < 0.74 else { continue }
+    let span = p.joints.values.map { $0[1] }
+    let size = (span.max()! - span.min()!) * h
+    guard size < min(w, h) * 0.34, size > 0.035 * h else { continue }
+    let side = min(min(w, h), max(0.18 * h, size * 2.25))
+    let x = max(0, min(w - side, hip[0] * w - 0.5 * side))
+    let y = max(0, min(h - side, hip[1] * h - 0.54 * side))
+    let rect = CGRect(x: x, y: y, width: side, height: side)
+    windows.append(SearchWindow(rect: rect, time: now))
+  }
+  for old in previous where now - old.time < 20 {
+    if !windows.contains(where: { $0.rect.contains(CGPoint(x: old.rect.midX, y: old.rect.midY)) }) {
+      windows.append(old)
+    }
+  }
+  return Array(windows.prefix(3))
+}
 func vision(_ path: String, _ out: String) throws {
   let asset = AVURLAsset(url: URL(fileURLWithPath: path))
   let gen = AVAssetImageGenerator(asset: asset)
@@ -188,6 +219,7 @@ func vision(_ path: String, _ out: String) throws {
   var frames = [Frame]()
   var last = [Int]()
   var lastT = -2.0
+  var windows = [SearchWindow]()
   var missed = 0
   for s in 0..<Int(ceil(duration)) {
     try autoreleasepool {
@@ -205,9 +237,12 @@ func vision(_ path: String, _ out: String) throws {
       let pix = Pixels(im)
       let bg = pix.background()
       let (shift, cut) = registration(last, bg)
+      if cut || t.seconds - lastT > 4 { windows = [] }
+      let people = try detect(im, pixels: pix, focus: windows.map { $0.rect })
+      windows = updateSearch(windows, people, im, t.seconds)
       frames.append(
         Frame(
-          t: t.seconds, people: try detect(im, pixels: pix), shift: shift,
+          t: t.seconds, people: people, shift: shift,
           cut: cut || t.seconds - lastT > 4))
       last = bg
       lastT = t.seconds

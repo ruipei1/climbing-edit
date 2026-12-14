@@ -296,6 +296,10 @@ def main():
         help="Raw cut selection (default: classic). Both modes use stabilized framing and the current audio mix.",
     )
     parser.add_argument(
+        "--no-transitions", action="store_false", dest="transitions",
+        help="Disable continuous takeoffs, matched cuts, landing dissolves and sound crossfades in new plans",
+    )
+    parser.add_argument(
         "--subject",
         metavar="TIME,X,Y",
         help="Optional climber anchor in top-left normalized image coordinates",
@@ -337,6 +341,8 @@ def main():
         args.raw, args.review = args.review, None
     if sum(x is not None for x in (args.review, args.mix_existing, args.raw, args.use_plan)) != 1:
         parser.error("Provide raw footage, a review JSON, --use-plan JSON, or --mix-existing EDIT.")
+    if not args.transitions and not args.raw:
+        parser.error("--no-transitions applies only to new raw analysis. Saved plans contain their transitions.")
     if args.editing and not args.raw:
         parser.error("--editing applies only when analyzing a raw movie. Saved plans already contain cuts.")
     if args.denoise is None:

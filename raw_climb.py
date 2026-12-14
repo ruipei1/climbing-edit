@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 
+from transitions import continuous_ranges, match_cuts, refine_match, render_ambience, timeline
 from apply_review import binary, grade_filter, h264_options, mix_music, probe
 
 
@@ -687,6 +688,10 @@ def conversations(ground, audio, duration, *, editing="classic"):
 def framing(track, a, b, *, landing=False):
     """Park the camera while the body fits. Pan only to protect the margins."""
     samples = [(i, track[i]) for i in range(int(a), min(len(track), math.ceil(b))) if track[i]]
+    return compose(samples, a, b, landing=landing)
+
+
+def compose(samples, a, b, *, landing=False, joins=()):
     wide = 1.0, [[0, 0.5, 0.5]], "wide (uncertain track)"
     if not samples or len(samples) < (b-a) * 0.60:
         return wide
@@ -698,7 +703,7 @@ def framing(track, a, b, *, landing=False):
     size = statistics.median(p["size"] for _, p in samples)
     travel = max(p["xy"][1] for _, p in samples) - min(p["xy"][1] for _, p in samples)
     # Include route context on longer pitches. Use one focal length per shot.
-    fraction = max(0.5 + min(0.16, travel * 0.24), size / 0.245, 0.76 if landing else 0)
+    fraction = max(0.5 + min(0.14 if joins else 0.16, travel * 0.24), size / 0.245, 0.76 if landing else 0)
     fraction = max(fraction, max(1.22 * (v[j+2] - v[j]) for _, v in boxes for j in (0, 1)))
     while fraction < 1:
         fraction = min(1, math.ceil(fraction*1000)/1000)
@@ -730,9 +735,26 @@ def framing(track, a, b, *, landing=False):
                 safe = False
                 break
             points.append([max(0, i-a), *[round(x, 6) for x in xy]])
+        if safe and joins:
+            # Freeze the same background on either side of a match cut. Widen
+            # the group if a paused camera would crop out a visible limb.
+            stops = []
+            for t in joins:
+                closest = min(points, key=lambda row: abs(row[0]-t))
+                x, y = closest[1:]
+                for point, (_, box) in zip(points, boxes):
+                    if abs(point[0]-t) <= 1:
+                        point[1:] = [x, y]
+                        if any(c-half > box[j]+1e-6 or c+half < box[j+2]-1e-6
+                               for j,c in enumerate((x,y))):
+                            safe = False
+                stops.append([t, x, y])
+            points = sorted(points+stops, key=lambda p: p[0])
+            # Keep the exact boundary keys even on straight portions of a pan.
+            points = list({q[0]: q for q in points}.values())
         if safe:
             points[0][0] = 0
-            keys = simplify(points, tolerance=0.0005)
+            keys = points if joins else simplify(points, tolerance=0.0005)
             if len({tuple(row[1:]) for row in keys}) == 1:
                 return fraction, keys[:1], "locked"
             return fraction, keys, "smooth pan"
@@ -755,7 +777,37 @@ def simplify(points, tolerance=0.007):
     return simplify(points[: i + 1], tolerance)[:-1] + simplify(points[i:], tolerance)
 
 
-def select_cuts(frames, audio, duration, aspect, anchor, editing, reactions):
+def match_framing(shots, track):
+    """Compose consecutive matched clips as one shot on the shortened timeline."""
+    i = 0
+    while i < len(shots):
+        j = i + 1
+        while j < len(shots) and shots[j].get("transition", {}).get("type") == "match":
+            j += 1
+        group = shots[i:j]
+        i = j
+        if len(group) < 2:
+            continue
+        samples, bounds = [], [0]
+        for shot in group:
+            a, b = shot["start"], shot["end"]
+            samples.extend((bounds[-1]+(k-a), track[k]) for k in range(math.ceil(a), math.ceil(b))
+                           if track[k])
+            bounds.append(bounds[-1]+b-a)
+        fraction, keys, mode = compose(samples, 0, bounds[-1], joins=bounds[1:-1])
+        for shot, lo, hi in zip(group, bounds, bounds[1:]):
+            local = [[round(t-lo, 6), x, y] for t, x, y in keys if lo <= t <= hi]
+            if not local or fraction == 1 or len({tuple(k[1:]) for k in local}) == 1:
+                local = [[0, *keys[0][1:]]] if not local else local[:1]
+                local[0][0] = 0
+            else:
+                local = simplify(local, tolerance=0.0005)
+            shot.update(crop_fraction=fraction, centers=local,
+                        framing="locked" if len(local) == 1 and fraction < 1 else mode,
+                        subpixel=fraction < 1)
+
+
+def select_cuts(frames, audio, duration, aspect, anchor, editing, reactions, transitions):
     """Choose intervals on the raw timeline before deciding how to frame them."""
     if editing not in ("classic", "updated"):
         raise ValueError(f"Unknown editing mode: {editing}")
@@ -764,7 +816,22 @@ def select_cuts(frames, audio, duration, aspect, anchor, editing, reactions):
     bouts = attempts(act, ground, sc, tr, editing=editing)
     active, duplicates = filter_repeats(bouts, tr, sc, aspect, editing=editing)
     speech = conversations(ground, audio, duration, editing=editing)
-    outcomes = landings(tr, sc, ground, active) if editing == "updated" else []
+    if transitions and active:
+        # Preserve the selected climbing bouts. Use the stricter identity links
+        # to position cuts and to recognize the actual return after occlusion.
+        if editing == "classic":
+            linked, _, _, _ = track_people(frames, duration, aspect, anchor, editing="updated")
+            visible = [k for a,b in active for k in range(a,b) if tr[k]]
+            if visible and sum(tr[k] == linked[k] for k in visible) >= len(visible)*0.5:
+                tr = linked
+                _, ground = evidence(tr, sc, pop, aspect, editing="updated")
+        active = continuous_ranges(active, sc, ground, tr)
+        # Keep identifiable dialogue, but replace detached crowd noise with
+        # the continuous approach to the first move.
+        speech = [(a,b,r) for a,b,r in speech if any(
+            meaningful(q) and q["end"] > a and q["start"] < b for q in audio["phrases"]
+        ) or any(x < b and a < y for x,y in reactions)]
+    outcomes = landings(tr, sc, ground, active) if transitions or editing == "updated" else []
     # Avoid starting a return in the middle of an audible reaction.
     for j, (a, b) in enumerate(outcomes):
         for lo, hi in reactions:
@@ -776,7 +843,7 @@ def select_cuts(frames, audio, duration, aspect, anchor, editing, reactions):
     for a, b in zip(edges, edges[1:]):
         mid = (a + b) / 2
         why = next((r for x, y, r in speech if x <= mid < y), None)
-        if editing == "classic" and why:
+        if editing == "classic" and why and not transitions:
             # Classic keeps the entire exchange, including overlaps with climbing.
             kind, reason = "ground", why
         elif any(x <= mid < y for x, y in active):
@@ -802,27 +869,28 @@ def select_cuts(frames, audio, duration, aspect, anchor, editing, reactions):
         raise ValueError(
             "No climbing movement or ground conversation qualified for an edit. Try a subject anchor if multiple people are visible."
         )
-    if editing == "updated":
+    if editing == "updated" and not transitions:
         # Establish the whole wall just before leaving the floor on a long ascent.
         for i, (a, b, kind, _) in enumerate(rows):
             if kind == "climb" and b-a >= 30 and any(ground[int(a):int(a)+3]):
                 rows[i][0] += 3
                 rows.insert(i, [a, a+3, "establish", "show the wall and takeoff"])
                 break
-    return rows, tr, identity, duplicates
+    return rows, tr, identity, duplicates, sc
 
 
-def plan_edit(source, video, frames, audio, anchor, *, editing="classic"):
+def plan_edit(source, video, frames, audio, anchor, *, editing="classic", transitions=True, refine=None):
     duration = float(video["duration"])
     w, h = display_size(video)
     reactions = [(q["start"], q["end"]) for q in audio["phrases"] if meaningful(q)]
     reactions += [(q["start"], q["end"]) for q in audio["sounds"] if q["laughter"] >= 0.65]
-    rows, tr, identity, duplicates = select_cuts(frames, audio, duration, w/h, anchor, editing, reactions)
+    rows, tr, identity, duplicates, sc = select_cuts(
+        frames, audio, duration, w/h, anchor, editing, reactions, transitions)
+    rows = [row for row in rows if row[1]-row[0] >= 0.25]
+    joins = match_cuts(rows, tr, sc, frames, w/h, refine) if transitions else [None]*len(rows)
     # Both selectors feed the same stabilized camera and reaction-aware mix.
     shots = []
-    for a, b, kind, reason in rows:
-        if b - a < 0.25:
-            continue
+    for (a, b, kind, reason), join in zip(rows, joins):
         if kind in ("climb", "landing"):
             fraction, keys, mode = framing(tr, a, b, landing=kind == "landing")
         else:
@@ -838,6 +906,8 @@ def plan_edit(source, video, frames, audio, anchor, *, editing="classic"):
                 centers=keys,
             )
         )
+        if join:
+            shots[-1]["transition"] = join
         highlights = [[round(max(a, x), 3), round(min(b, y), 3)]
                       for x, y in sorted(reactions) if min(b, y) > max(a, x)]
         if highlights:
@@ -848,6 +918,8 @@ def plan_edit(source, video, frames, audio, anchor, *, editing="classic"):
                 for p in audio["phrases"]
                 if min(b, p["end"]) - max(a, p["start"]) > 0.3
             ]
+    if transitions:
+        match_framing(shots, tr)
     dropped = []
     boundaries = sorted(
         {
@@ -873,6 +945,7 @@ def plan_edit(source, video, frames, audio, anchor, *, editing="classic"):
     return {
         "schema": "climbing-raw-v1",
         "editing": editing,
+        "transitions": transitions,
         "source": str(source.resolve()),
         "source_bytes": source.stat().st_size,
         "duration": duration,
@@ -892,7 +965,7 @@ def display_size(video):
     return w, h
 
 
-def analyze(source, streams, work, anchor, language, *, editing="classic"):
+def analyze(source, streams, work, anchor, language, *, editing="classic", transitions=True):
     swift = shutil.which("swiftc")
     if sys.platform != "darwin" or not swift:
         raise ValueError(
@@ -952,7 +1025,11 @@ def analyze(source, streams, work, anchor, language, *, editing="classic"):
         vision.result()
         speech.result()
     video = next(s for s in streams if s["codec_type"] == "video")
-    return plan_edit(source, video, json.loads(poses.read_text()), json.loads(sound.read_text()), anchor, editing=editing)
+    def refine(*args):
+        return refine_match(lambda *params: read_luma(source, work, *params), *args)
+
+    return plan_edit(source, video, json.loads(poses.read_text()), json.loads(sound.read_text()), anchor,
+                     editing=editing, transitions=transitions, refine=refine)
 
 
 def parse_anchor(value):
@@ -1011,7 +1088,16 @@ def validate(plan, source, video):
     last = 0.0
     if not plan["shots"]:
         raise ValueError("The plan contains no retained shots.")
-    for s in plan["shots"]:
+    for i, s in enumerate(plan["shots"]):
+        join = s.get("transition")
+        if join is not None:
+            if not isinstance(join, dict) or not i or join.get("type") not in ("match", "cut", "dissolve"):
+                raise ValueError("Invalid incoming transition in the plan.")
+            if not all(isinstance(join.get(k), (float, int)) for k in ("audio", "video")) or not (
+                0 <= join["video"] <= join["audio"] <= 2 and
+                (join["type"] == "dissolve") == (join["video"] > 0)
+            ):
+                raise ValueError("Invalid transition durations in the plan.")
         if not last - 0.0001 <= s["start"] < s["end"] <= duration + 0.001:
             raise ValueError("Shots must be in order, non-overlapping and within the raw timeline.")
         last = s["end"]
@@ -1027,11 +1113,7 @@ def validate(plan, source, video):
             prev = t
 
 
-def render_chunk(command, source, shot, frames, rate, width, height, work):
-    """Stream subpixel pans to the encoder. Locked shots need no extra decoder."""
-    if not needs_pan(shot):
-        subprocess.run(command, check=True)
-        return
+def camera_command(source, work, start, rate, width, height, fraction, centers):
     exe = work / "smooth-pan"
     if not exe.exists():
         if sys.platform != "darwin" or not shutil.which("swiftc"):
@@ -1039,12 +1121,33 @@ def render_chunk(command, source, shot, frames, rate, width, height, work):
         subprocess.run(["swiftc", "-O", "-suppress-warnings",
                         str(Path(__file__).with_name("SmoothPan.swift")), "-o", str(exe)], check=True)
     spec = work / "pan.json"
-    fraction = shot["crop_fraction"]
     spec.write_text(json.dumps(dict(
-        start=shot["start"], rate=rate, width=width, height=height, fraction=fraction,
-        centers=camera_path(shot["centers"], frames, rate, fraction),
+        start=start, rate=rate, width=width, height=height, fraction=fraction, centers=centers,
     )))
-    with subprocess.Popen([str(exe), str(source), str(spec)], stdout=subprocess.PIPE) as camera:
+    return [str(exe), str(source), str(spec)]
+
+
+def read_luma(source, work, start, fraction, center, count):
+    """The first plane of each small NV12 frame is its luminance."""
+    command = camera_command(source, work, start, 10, 32, 56, fraction, [center]*count)
+    pixels = subprocess.check_output(command)
+    n = 32*56
+    return [pixels[i:i+n] for i in range(0, len(pixels), n*3//2)]
+
+
+def shot_camera(source, shot, frames, rate, width, height, work, limit=None):
+    fraction = shot["crop_fraction"]
+    path = camera_path(shot["centers"], frames, rate, fraction)
+    return camera_command(source, work, shot["start"], rate, width, height, fraction, path[:limit])
+
+
+def render_chunk(command, source, shot, frames, rate, width, height, work):
+    """Stream subpixel pans to the encoder. Locked shots need no extra decoder."""
+    if not needs_pan(shot):
+        subprocess.run(command, check=True)
+        return
+    pan = shot_camera(source, shot, frames, rate, width, height, work)
+    with subprocess.Popen(pan, stdout=subprocess.PIPE) as camera:
         try:
             subprocess.run(command, stdin=camera.stdout, check=True)
         finally:
@@ -1054,16 +1157,16 @@ def render_chunk(command, source, shot, frames, rate, width, height, work):
 
 
 def needs_pan(shot):
-    return shot["crop_fraction"] < 1 and len({tuple(row[1:]) for row in shot["centers"]}) > 1
+    return shot["crop_fraction"] < 1 and (
+        shot.get("subpixel", False) or len({tuple(row[1:]) for row in shot["centers"]}) > 1)
 
 
 def camera_levels(shots, rate, with_music):
     """Attenuate gym ambience. Briefly restore a little more sound for reactions."""
     bed = 0.16 if with_music else 0.40
     intervals = []
-    elapsed = 0
-    for shot in shots:
-        frames = max(1, round((shot["end"] - shot["start"]) * rate))
+    for shot, clock in zip(shots, timeline(shots, rate)):
+        frames, elapsed = clock.frames, clock.start
         highlights = shot.get("reactions", [])
         peak = 0.43 if with_music else 0.68
         if shot["kind"] == "ground":
@@ -1079,7 +1182,6 @@ def camera_levels(shots, rate, with_music):
                 intervals[-1][1] = max(hi, intervals[-1][1])
             else:
                 intervals.append([lo, hi, peak])
-        elapsed += frames
 
     # A balanced expression also works on long movies with many exchanges.
     gains = [f"{bed:.3f}"]
@@ -1102,89 +1204,75 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True, with_m
     out_w, out_h = (max(2, 2 * round(k * scale / 2)) for k in (w, h))
     has_audio = any(s["codec_type"] == "audio" for s in streams)
     encoder = h264_options({**video, "bit_rate": "18000000" if max(out_w, out_h) > 1280 else "8000000"})
-    # Seeking and encoding one shot at a time keeps memory bounded on long recordings.
-    manifest = ["ffconcat version 1.0"]
-    total_frames = 0
-    for i, s in enumerate(plan["shots"]):
-        start, end = s["start"], s["end"]
-        frames = max(1, round((end - start) * rate))
-        duration = frames / rate
-        audio_samples = round((total_frames + frames) * 48000 / rate) - round(total_frames * 48000 / rate)
-        chunk = work / f"shot-{i:04}.mov"
-        command = [ff, "-hide_banner", "-nostdin", "-loglevel", "error", "-n"]
-        moving = needs_pan(s)
-        if moving:
+    shots = plan["shots"]
+    timing = timeline(shots, rate)
+    total_frames = timing[-1].end
+
+    def picture_input(command, index, *, head=False):
+        """Use the same framing for a dissolve and for its continuing shot."""
+        shot, clock = shots[index], timing[index]
+        count = clock.overlap if head else clock.frames
+        if needs_pan(shot):
+            pipe = "pipe:0"
+            if head:
+                # stdin can already carry the outgoing pan. Cache only the few
+                # incoming frames needed by xfade, before any lossy encoding.
+                scratch = work / "dissolve.nv12"
+                pan = shot_camera(source, shot, clock.frames, rate, out_w, out_h, work, count)
+                with scratch.open("wb") as dest:
+                    subprocess.run(pan, stdout=dest, check=True)
+                pipe = str(scratch)
             command += ["-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", f"{out_w}x{out_h}",
-                        "-framerate", str(rate), "-i", "pipe:0"]
-        elif "h264_videotoolbox" in encoder:
-            command += ["-hwaccel", "auto"]
-        if not moving or has_audio:
-            command += ["-ss", f"{start:.7f}", "-t", f"{end - start:.7f}", "-i", str(source)]
-        if not has_audio:
-            command += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
-        vf = ["format=yuv420p"] if moving else [f"fps={rate}:start_time=0"]
-        frac = s["crop_fraction"]
-        if not moving:
+                        "-framerate", str(rate), "-i", pipe]
+            vf = ["format=yuv420p", "setsar=1"]
+        else:
+            if "h264_videotoolbox" in encoder:
+                command += ["-hwaccel", "auto"]
+            command += ["-ss", f"{shot['start']:.7f}", "-t", f"{count/rate:.7f}", "-i", str(source)]
+            vf = [f"fps={rate}:start_time=0"]
+            frac = shot["crop_fraction"]
             if frac < 1:
                 cw = max(2, 2 * round(w * frac / 2))
                 ch = max(2, 2 * round(h * frac / 2))
-                _, cx, cy = s["centers"][0]
+                _, cx, cy = shot["centers"][0]
                 x = clamp(2*round((w*cx-cw/2)/2), 0, w-cw)
                 y = clamp(2*round((h*cy-ch/2)/2), 0, h-ch)
                 vf.append(f"crop={cw}:{ch}:{x}:{y}")
             vf += [f"scale={out_w}:{out_h}:flags=lanczos", "setsar=1"]
         if grade:
             vf.append(grade_filter(video))
-        vf += [
-            "tpad=stop_mode=clone:stop_duration=0.2",
-            f"trim=end_frame={frames}",
-            f"settb=1/{rate}",
-            "setpts=N",
-        ]
-        af = ["aresample=48000", "apad", f"atrim=end_sample={audio_samples}", "asetpts=N/SR/TB"]
-        # Leave continuous camera audio intact across framing changes.
-        fade = min(16800 if s["kind"] == "landing" else 5760, audio_samples // 2)
-        if not i or start - plan["shots"][i-1]["end"] > 0.001:
-            af.append(f"afade=t=in:ss=0:ns={fade}")
-        if i+1 == len(plan["shots"]) or plan["shots"][i+1]["start"] - end > 0.001:
-            af.append(f"afade=t=out:ss={audio_samples - fade}:ns={fade}")
-        command += [
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0" if moving or not has_audio else "0:a:0",
-            "-vf",
-            ",".join(vf),
-            "-af",
-            ",".join(af),
-            *encoder,
-            "-r",
-            str(rate),
-            "-fps_mode",
-            "cfr",
-            "-g",
-            str(2 * rate),
-            "-video_track_timescale",
-            str(rate * 1000),
-            "-movie_timescale",
-            "48000",
-            "-c:a",
-            "pcm_s16le",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-map_metadata",
-            "-1",
-            str(chunk),
-        ]
-        print(f"Rendering {i + 1}/{len(plan['shots'])}: {start:.1f}–{end:.1f}s ({s['kind']})", flush=True)
-        render_chunk(command, source, s, frames, rate, out_w, out_h, work)
+        skip = 0 if head else clock.overlap
+        vf += ["tpad=stop_mode=clone:stop_duration=0.2",
+               f"trim=start_frame={skip}:end_frame={count}", f"settb=1/{rate}", "setpts=N"]
+        return ",".join(vf)
+
+    manifest = ["ffconcat version 1.0"]
+    for i, (s, clock) in enumerate(zip(shots, timing)):
+        start, end = s["start"], s["end"]
+        frames = clock.frames-clock.overlap
+        chunk = work / f"shot-{i:04}.mov"
+        command = [ff, "-hide_banner", "-nostdin", "-loglevel", "error", "-n"]
+        current = picture_input(command, i)
+        dissolve = timing[i+1].overlap if i+1 < len(shots) else 0
+        if dissolve:
+            incoming = picture_input(command, i+1, head=True)
+            # xfade needs an explicit constant rate after trimming and setpts.
+            filters = (f"[0:v:0]{current},fps={rate},format=yuv444p[outgoing];"
+                       f"[1:v:0]{incoming},fps={rate},format=yuv444p[incoming];"
+                       f"[outgoing][incoming]xfade=transition=fade:duration={dissolve/rate:.9f}:"
+                       f"offset={(frames-dissolve)/rate:.9f},format=yuv420p[v]")
+            command += ["-filter_complex", filters, "-map", "[v]"]
+        else:
+            command += ["-map", "0:v:0", "-vf", current]
+        command += ["-an", *encoder, "-r", str(rate), "-fps_mode", "cfr", "-g", str(2*rate),
+                    "-video_track_timescale", str(rate*1000), "-movie_timescale", "48000",
+                    "-map_metadata", "-1", str(chunk)]
+        print(f"Rendering {i + 1}/{len(shots)}: {start:.1f}–{end:.1f}s ({s['kind']})", flush=True)
+        render_chunk(command, source, s, clock.frames, rate, out_w, out_h, work)
         tracks = probe(chunk)
         if int(tracks[0]["nb_frames"]) != frames:
-            raise RuntimeError(f"Incomplete picture in shot {i + 1}.")
-        manifest.extend([f"file '{chunk.name}'", f"duration {duration:.9f}"])
-        total_frames += frames
+            raise RuntimeError(f"Incomplete picture in shot {i+1}. Expected {frames} frames, got {tracks[0]['nb_frames']}.")
+        manifest.extend([f"file '{chunk.name}'", f"duration {frames/rate:.9f}"])
     listing = work / "shots.ffconcat"
     listing.write_text("\n".join(manifest) + "\n")
     inputs = [
@@ -1202,9 +1290,12 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True, with_m
     samples = round(total_frames * 48000 / rate)
     af = f"aresample=48000,apad,atrim=end_sample={samples},asetpts=N/SR/TB"
     if has_audio:
+        ambience = render_ambience(ff, source, shots, timing, rate, work)
+        sound = ["-i", str(ambience)]
+        sound_inputs = [ff, "-hide_banner", "-nostdin", "-nostats", *sound]
         target = "loudnorm=I=-19:LRA=12:TP=-1.5"
         meter = subprocess.run(
-            inputs + ["-vn", "-af", target + ":print_format=json", "-f", "null", "-"],
+            sound_inputs + ["-vn", "-af", target + ":print_format=json", "-f", "null", "-"],
             capture_output=True,
             text=True,
             check=True,
@@ -1219,19 +1310,19 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True, with_m
                 "offset": "target_offset",
             }
             af = target + ":" + ":".join(f"{k}={m[v]}" for k, v in names.items()) + ":linear=true," + af
-    audio_track = "0:a:0"
+    else:
+        sound = ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
     if denoise and has_audio:
         from audio_cleanup import clean_audio
 
-        cleaned = clean_audio(inputs, work, channels=2, audio_filter=af)
+        cleaned = clean_audio(sound_inputs, work, channels=2, audio_filter=af)
         if cleaned:
-            inputs += cleaned
-            audio_track = "1:a:0"
+            sound = cleaned
             af = f"atrim=end_sample={samples},asetpts=N/SR/TB"
     if has_audio:
         af += "," + camera_levels(plan["shots"], rate, with_music)
     subprocess.run(
-        inputs
+        inputs + sound
         + [
             "-v",
             "error",
@@ -1239,7 +1330,7 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True, with_m
             "-map",
             "0:v:0",
             "-map",
-            audio_track,
+            "1:a:0",
             "-c:v",
             "copy",
             "-af",
@@ -1294,7 +1385,8 @@ def raw_workflow(args, music, grade):
         if not supplied:
             editing = args.editing or "classic"
             print(f"Analyzing with {editing} cuts and stabilized framing…", flush=True)
-            plan = analyze(source, streams, work, parse_anchor(args.subject), args.language, editing=editing)
+            plan = analyze(source, streams, work, parse_anchor(args.subject), args.language,
+                           editing=editing, transitions=args.transitions)
         validate(plan, source, video)
         if not supplied:
             draft = work / "plan.json"

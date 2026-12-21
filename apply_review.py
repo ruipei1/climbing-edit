@@ -251,16 +251,18 @@ def choose_music(args, suggested):
     return path
 
 
-def choose_grade(option):
+def choose_effect(option, prompt, default):
     if option is not None:
         return option
     if not sys.stdin.isatty():
-        return False
+        return default
     while True:
-        answer = input("Apply the subtle warm filter? [y/N] ").strip().lower()
+        answer = input(f"{prompt} [{'Y/n' if default else 'y/N'}] ").strip().lower()
+        if not answer:
+            return default
         if answer in ("y", "yes"):
             return True
-        if answer in ("", "n", "no"):
+        if answer in ("n", "no"):
             return False
         print("Enter y or n.")
 
@@ -345,26 +347,26 @@ def main():
         parser.error("--no-transitions applies only to new raw analysis. Saved plans contain their transitions.")
     if args.editing and not args.raw:
         parser.error("--editing applies only when analyzing a raw movie. Saved plans already contain cuts.")
-    if args.denoise is None:
-        args.denoise = args.mix_existing is None
+    if args.use_plan and (args.plan_only or args.subject):
+        parser.error("--plan-only and --subject apply when analyzing new raw footage.")
+    if not (args.raw or args.use_plan) and (args.output or args.plan_only or args.subject or args.language!="en-US"):
+        parser.error("--output, --plan-only, --subject and --language belong to raw footage mode.")
+    plan = json.loads(args.review.read_text()) if args.review else {}
+    suggested = (args.review.parent / plan["suggested_music"]) if plan.get("suggested_music") else None
+    music, grade = None, False
+    if not args.plan_only:
+        music = choose_music(args, suggested)
+        grade = choose_effect(args.grade, "Apply the subtle warm filter?", False)
+        args.denoise = choose_effect(args.denoise, "Reduce wind and steady background noise?",
+                                     args.mix_existing is None)
     if args.raw or args.use_plan:
         from raw_climb import raw_workflow
 
-        if args.use_plan and (args.plan_only or args.subject):
-            parser.error("--plan-only and --subject apply when analyzing new raw footage.")
-        music = None if args.plan_only else choose_music(args, None)
-        grade = False if args.plan_only else choose_grade(args.grade)
         try:
             raw_workflow(args, music, grade)
         except (ValueError, FileExistsError) as exc:
             raise SystemExit(str(exc)) from None
         return
-    if args.output or args.plan_only or args.subject or args.language!="en-US":
-        parser.error("--output, --plan-only, --subject and --language belong to raw footage mode.")
-    plan = json.loads(args.review.read_text()) if args.review else {}
-    suggested = (args.review.parent / plan["suggested_music"]) if plan.get("suggested_music") else None
-    music = choose_music(args, suggested)
-    grade = choose_grade(args.grade)
     if args.mix_existing:
         if music is None and not grade and not args.denoise:
             print("Music and filter skipped.")

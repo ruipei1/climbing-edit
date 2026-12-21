@@ -76,8 +76,11 @@ func render(_ source: URL, _ pan: Pan) throws {
             }
             let image = CIImage(cvPixelBuffer: pixels).transformed(by: orient)
             let rect = image.extent
-            let sx = bounds.width / (rect.width * pan.fraction)
-            let sy = bounds.height / (rect.height * pan.fraction)
+            // Zoom frames also specify a crop size. Constant pans and the
+            // small match-cut previews use the shot's original fraction.
+            let fraction = xy.count == 3 ? xy[2] : pan.fraction
+            let sx = bounds.width / (rect.width * fraction)
+            let sy = bounds.height / (rect.height * fraction)
             let x = rect.minX + rect.width * xy[0]
             let y = rect.minY + rect.height * (1-xy[1])
             let transform = CGAffineTransform(a: sx, b: 0, c: 0, d: sy,

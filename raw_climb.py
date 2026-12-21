@@ -15,6 +15,7 @@ import sys
 import tempfile
 
 from transitions import continuous_ranges, match_cuts, refine_match, render_ambience, timeline
+from rests import trim_rests
 from apply_review import binary, grade_filter, h264_options, mix_music, probe
 
 
@@ -258,12 +259,13 @@ def high_hand(p):
     return bool(neck and any(j[h][1] < neck[1] + 0.045 * p["size"] for h in ("lw", "rw") if h in j))
 
 
-def spans(flags, gap=0):
+def spans(flags, gap=0, scenes=None):
     ranges = []
     for i, on in enumerate(flags):
         if not on:
             continue
-        if ranges and i - ranges[-1][1] <= gap:
+        if (ranges and i - ranges[-1][1] <= gap
+                and (scenes is None or scenes[i] == scenes[ranges[-1][1]-1])):
             ranges[-1][1] = i + 1
         else:
             ranges.append([i, i + 1])
@@ -777,12 +779,13 @@ def simplify(points, tolerance=0.007):
     return simplify(points[: i + 1], tolerance)[:-1] + simplify(points[i:], tolerance)
 
 
-def match_framing(shots, track):
-    """Compose consecutive matched clips as one shot on the shortened timeline."""
+def match_framing(shots, track, scenes):
+    """Keep one camera across cuts on the same wall, including imperfect pose matches."""
     i = 0
     while i < len(shots):
         j = i + 1
-        while j < len(shots) and shots[j].get("transition", {}).get("type") == "match":
+        while (j < len(shots) and shots[j-1]["kind"] == shots[j]["kind"] == "climb"
+               and scenes[math.ceil(shots[j-1]["end"])-1] == scenes[int(shots[j]["start"])]):
             j += 1
         group = shots[i:j]
         i = j
@@ -807,6 +810,26 @@ def match_framing(shots, track):
                         subpixel=fraction < 1)
 
 
+def bookend_zoom(shots):
+    """Use the full view at takeoff and ease back out for a continuous landing."""
+    first = next((s for s in shots if s["kind"] == "climb"), None)
+    if first and first["crop_fraction"] < 1:
+        duration = first["end"]-first["start"]
+        if duration >= 5:
+            first["zoom_in"] = [1.25, min(7, duration-0.5)]
+    for prev, shot in zip(shots, shots[1:]):
+        if (prev["kind"] != "climb" or shot["kind"] != "landing"
+                or abs(prev["end"]-shot["start"]) > 0.001):
+            continue
+        duration = prev["end"]-prev["start"]
+        start = max(prev.get("zoom_in", [0, 0])[1]+0.5, duration-6)
+        if prev["crop_fraction"] < 1:
+            if duration-start < 3:
+                continue
+            prev["zoom_out"] = [start, duration]
+        shot.update(crop_fraction=1.0, centers=[[0, 0.5, 0.5]], framing="wide")
+
+
 def select_cuts(frames, audio, duration, aspect, anchor, editing, reactions, transitions):
     """Choose intervals on the raw timeline before deciding how to frame them."""
     if editing not in ("classic", "updated"):
@@ -815,6 +838,7 @@ def select_cuts(frames, audio, duration, aspect, anchor, editing, reactions, tra
     act, ground = evidence(tr, sc, pop, aspect, editing=editing)
     bouts = attempts(act, ground, sc, tr, editing=editing)
     active, duplicates = filter_repeats(bouts, tr, sc, aspect, editing=editing)
+    rests = []
     speech = conversations(ground, audio, duration, editing=editing)
     if transitions and active:
         # Preserve the selected climbing bouts. Use the stricter identity links
@@ -824,8 +848,21 @@ def select_cuts(frames, audio, duration, aspect, anchor, editing, reactions, tra
             visible = [k for a,b in active for k in range(a,b) if tr[k]]
             if visible and sum(tr[k] == linked[k] for k in visible) >= len(visible)*0.5:
                 tr = linked
-                _, ground = evidence(tr, sc, pop, aspect, editing="updated")
+                technical, ground = evidence(tr, sc, pop, aspect, editing="updated")
+                # A clip or a foot change can happen just beyond the classic
+                # padding. Keep a short visible follow-through before a rest.
+                for left, right in zip(active, active[1:]):
+                    end, start = left[1], right[0]
+                    if start-end >= 6 and sc[end-1] == sc[start] and not any(ground[end:start]):
+                        for k in range(end, end+2):
+                            if technical[k]:
+                                left[1] = k+1
+                        for k in range(start-1, start-3, -1):
+                            if technical[k]:
+                                right[0] = k
         active = continuous_ranges(active, sc, ground, tr)
+        keep, rests = trim_rests(active, bouts, tr, sc, ground, aspect, reactions)
+        active = spans(keep, scenes=sc)
         # Keep identifiable dialogue, but replace detached crowd noise with
         # the continuous approach to the first move.
         speech = [(a,b,r) for a,b,r in speech if any(
@@ -876,7 +913,7 @@ def select_cuts(frames, audio, duration, aspect, anchor, editing, reactions, tra
                 rows[i][0] += 3
                 rows.insert(i, [a, a+3, "establish", "show the wall and takeoff"])
                 break
-    return rows, tr, identity, duplicates, sc
+    return rows, tr, identity, duplicates, sc, rests
 
 
 def plan_edit(source, video, frames, audio, anchor, *, editing="classic", transitions=True, refine=None):
@@ -884,7 +921,7 @@ def plan_edit(source, video, frames, audio, anchor, *, editing="classic", transi
     w, h = display_size(video)
     reactions = [(q["start"], q["end"]) for q in audio["phrases"] if meaningful(q)]
     reactions += [(q["start"], q["end"]) for q in audio["sounds"] if q["laughter"] >= 0.65]
-    rows, tr, identity, duplicates, sc = select_cuts(
+    rows, tr, identity, duplicates, sc, rests = select_cuts(
         frames, audio, duration, w/h, anchor, editing, reactions, transitions)
     rows = [row for row in rows if row[1]-row[0] >= 0.25]
     joins = match_cuts(rows, tr, sc, frames, w/h, refine) if transitions else [None]*len(rows)
@@ -919,7 +956,8 @@ def plan_edit(source, video, frames, audio, anchor, *, editing="classic", transi
                 if min(b, p["end"]) - max(a, p["start"]) > 0.3
             ]
     if transitions:
-        match_framing(shots, tr)
+        match_framing(shots, tr, sc)
+        bookend_zoom(shots)
     dropped = []
     boundaries = sorted(
         {
@@ -927,13 +965,14 @@ def plan_edit(source, video, frames, audio, anchor, *, editing="classic", transi
             duration,
             *[t for s in shots for t in (s["start"], s["end"])],
             *[min(t, duration) for pair in duplicates for t in pair],
+            *[min(t, duration) for x, y, _ in rests for t in (x, y)],
         }
     )
     for a, b in zip(boundaries, boundaries[1:]):
         t = (a + b) / 2
         if b - a < 0.01 or any(s["start"] <= t < s["end"] for s in shots):
             continue
-        reason = (
+        reason = next((why for x, y, why in rests if x <= t < y),
             "repeated movement in the same part of the wall"
             if any(x <= t < y for x, y in duplicates)
             else "rest, reset, or insufficient climbing/conversation evidence"
@@ -1079,6 +1118,32 @@ def camera_path(keys, frames, rate, fraction):
     return path
 
 
+def shot_path(shot, frames, rate):
+    """Ease magnification and pan together so the growing view encloses the tracked crop."""
+    fraction = shot["crop_fraction"]
+    path = camera_path(shot["centers"], frames, rate, fraction)
+    if fraction == 1:
+        return path
+    for name in ("zoom_in", "zoom_out"):
+        if name not in shot:
+            continue
+        start, end = shot[name]
+        for i in range(frames):
+            t = i/rate
+            if (name == "zoom_in" and t >= end) or (name == "zoom_out" and t <= start):
+                continue
+            u = clamp((t-start)/(end-start), 0, 1)
+            if name == "zoom_out":
+                u = 1-u
+            # Quintic easing starts and ends with zero velocity and acceleration.
+            weight = u**3*(10-15*u+6*u*u)
+            size = 1/(1+weight*(1/fraction-1))
+            mix = (1-size)/(1-fraction)
+            x, y = path[i]
+            path[i] = [0.5+(x-0.5)*mix, 0.5+(y-0.5)*mix, size]
+    return path
+
+
 def validate(plan, source, video):
     if plan.get("schema") != "climbing-raw-v1":
         raise ValueError("Unrecognized raw edit plan.")
@@ -1103,6 +1168,15 @@ def validate(plan, source, video):
         last = s["end"]
         if not 0.05 <= s["crop_fraction"] <= 1:
             raise ValueError("Invalid crop size in the plan.")
+        earliest = 0
+        for name in ("zoom_in", "zoom_out"):
+            if name in s:
+                span = s[name]
+                if not (isinstance(span, list) and len(span) == 2
+                        and all(isinstance(t, (float, int)) for t in span)
+                        and earliest <= span[0] < span[1] <= s["end"]-s["start"]+0.002):
+                    raise ValueError("Zoom times must be ordered and within the shot.")
+                earliest = span[1]
         keys = s["centers"]
         if not keys or keys[0][0] != 0:
             raise ValueError("A shot needs a framing key at zero seconds.")
@@ -1137,7 +1211,7 @@ def read_luma(source, work, start, fraction, center, count):
 
 def shot_camera(source, shot, frames, rate, width, height, work, limit=None):
     fraction = shot["crop_fraction"]
-    path = camera_path(shot["centers"], frames, rate, fraction)
+    path = shot_path(shot, frames, rate)
     return camera_command(source, work, shot["start"], rate, width, height, fraction, path[:limit])
 
 
@@ -1158,7 +1232,8 @@ def render_chunk(command, source, shot, frames, rate, width, height, work):
 
 def needs_pan(shot):
     return shot["crop_fraction"] < 1 and (
-        shot.get("subpixel", False) or len({tuple(row[1:]) for row in shot["centers"]}) > 1)
+        "zoom_in" in shot or "zoom_out" in shot or shot.get("subpixel", False)
+        or len({tuple(row[1:]) for row in shot["centers"]}) > 1)
 
 
 def camera_levels(shots, rate, with_music):

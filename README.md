@@ -6,7 +6,15 @@ In Terminal, open the `climbing-edit` folder and run the editor with one raw mov
 python3 apply_review.py "/path/to/your-footage.mov"
 ```
 
-The script asks for a background music file and whether to apply the subtle warm filter. Press Return at either prompt to skip that option. If you choose music, the script reduces its volume under voices. The export and its cut list appear next to the footage as `your-footage - auto edit.mp4` and `your-footage - auto edit.json`.
+The script asks about music, color, and background noise. Press Return at each prompt for the defaults.
+
+1. Drag in a music file or press Return for camera audio only. Music gets quieter under voices.
+2. Enter `y` for a subtle warm filter. The default keeps the original colors.
+3. Press Return to reduce wind and steady noise, or enter `n` to skip cleanup.
+
+For a new video with no prompts, run `python3 apply_review.py "/path/to/your-footage.mov" --no-music --no-grade --denoise`. Replace `--denoise` with `--no-denoise` to disable cleanup.
+
+The export and its cut list appear next to the footage as `your-footage - auto edit.mp4` and `your-footage - auto edit.json`.
 
 For a fresh analysis of footage that already has an edit, use a new output name. Supply your own local song with `--music` or choose `--no-music`.
 
@@ -16,7 +24,7 @@ python3 apply_review.py "/path/to/your-footage.mov" --output "/path/to/second ed
 
 ## Choose the cuts
 
-**Classic cuts with smooth transitions are the default** for raw movies. Classic joins movements separated by up to four inactive seconds, trims repeated attempts, and keeps immediate catches. The transition pass then adjusts the edges of those shots.
+**Classic cuts with smooth transitions are the default** for raw movies. Classic joins movements separated by up to four inactive seconds, trims repeated attempts, and keeps immediate catches. Both editing modes then check for rests within shots, protect catches and adjust the cuts.
 
 Use `--editing updated` to join pauses of up to twelve seconds, give more weight to changes in foot placement, and protect the approach to a new high point. Both modes use the same transition pass.
 
@@ -26,12 +34,14 @@ python3 apply_review.py "/path/to/your-footage.mov" --editing updated --output "
 
 ## Transitions
 
-- **Takeoff.** When the editor sees the climber leave the floor, it keeps a few seconds of preparation in the first climbing shot. It also joins gaps of up to two seconds on the same wall. A separate ground conversation needs evidence of route discussion or a reaction.
-- **Rests.** The editor compares hips, hands, feet, position in the frame and apparent size on either side of an omitted rest. It checks nearby images ten times a second to refine the timing. Matched clips share the same camera position and zoom at the cut. If there is no reliable match, the editor keeps the original cut. Neither case dissolves between climbing moves.
-- **Return.** When the editor detects a descent and touchdown after a gap, it dissolves into the return over 0.4 seconds. It keeps the end of the descent and a brief moment on the floor. Continuous footage needs no dissolve.
+- **Opening.** The first climbing shot starts with the full wall for 1.25 seconds, then zooms gradually into the tracked framing by second seven. A shorter shot finishes the zoom earlier. Shots under five seconds and shots already framed wide skip the zoom.
+- **Continuous movement.** The editor keeps a few seconds of preparation before takeoff. It bridges brief gaps on the same wall, including short losses of tracking while clipping. Classic mode also checks for foot and hand movements near a cut before trimming.
+- **Rests.** The editor looks for planted feet, steady hips and a hand on the same hold. This helps it shorten shake-outs within an otherwise active sequence. It looks for matching poses and compares nearby images ten times a second to place the cut. Consecutive shots of the same climb share a camera path, even when the poses differ.
+- **Falls.** A rapid drop followed by a sustained hang keeps the approach, fall, catch and first swing. The editor skips the middle of the hang until it detects a new grip, progress or a change in tracking. It keeps the first move back up even when it resembles an earlier attempt. Check the cut list if someone is working moves at the same height.
+- **Return.** The camera eases back to a wide view for a continuous landing when the preceding shot has room. After a gap, a 0.4-second dissolve introduces the return.
 - **Sound.** Camera audio crossfades over 0.8 seconds across gaps, using extra sound from both sides of the cut to keep reactions in sync. Short clips and small gaps can shorten the blend. Music runs over the finished timeline.
 
-For the previous behavior, add `--no-transitions` when analyzing a raw movie. This skips the transition pass, including the extra takeoff and landing checks. It works with either editing mode.
+For the previous behavior, add `--no-transitions` when analyzing a raw movie. This skips the camera zooms, the additional rest and catch checks, and the cut and audio transitions. It works with either editing mode.
 
 ## Camera and sound in both modes
 
@@ -39,7 +49,7 @@ For the previous behavior, add `--no-transitions` when analyzing a raw movie. Th
 - Automatic crops vary by shot, up to 2×. The editor holds the frame steady while there is room to move, pans smoothly to leave space for the next moves and goes wide when uncertain. Subpixel pans use Core Image via `SmoothPan.swift`. A source that cuts off the top of the wall will still cut off those moves.
 - The editor lowers the camera sound, raises it gently around likely reactions, and gives ground conversations more volume. A supplied song runs continuously across cuts and ducks under voices. Background voices can still be audible, particularly when they overlap a reaction.
 
-Raw footage, saved plans and reviewed cuts get automatic wind and steady noise reduction during export. The editor eases off when speech or a brief sound rises above the background. It prints the duration of detected noise and bypasses clean audio. Music is mixed afterward. Use `--no-denoise` to skip noise reduction. The volume adjustments and fades still apply.
+Noise reduction defaults to on for raw footage, saved plans and reviewed cuts. It defaults to off for `--mix-existing`. The `--denoise` and `--no-denoise` flags skip the noise prompt. The editor eases off when speech or a brief sound rises above the background. It prints the duration of detected noise and bypasses clean audio. Music is mixed afterward. Use `--no-denoise` to skip noise reduction. The volume adjustments and fades still apply.
 
 The cut list uses seconds on the **raw movie’s timeline**. It lists each retained shot, why it was selected, its crop, and the omitted intervals. Ground shots include recognized dialogue when available. A repeat with subtle new footwork or a nearby conversation can be difficult to distinguish. The cut list lets you change those decisions.
 
@@ -52,6 +62,8 @@ python3 apply_review.py --use-plan "/path/to/your-footage - auto edit.json" --ou
 ```
 
 Reusing a saved plan preserves its timing, zoom and transitions. Older plans keep their original cuts. The `editing` and `transitions` fields record how a plan was made. Each incoming shot's optional `transition` entry controls its join, with `video` and `audio` durations in seconds. If you remove a shot, check the join on the following shot and remove the entry if it becomes the first shot. To regenerate cuts and framing, run the raw movie again with a new output name. Pass your music choice again on export.
+
+The optional `zoom_in` and `zoom_out` pairs give the start and end times in seconds from the start of that shot. For example, `"zoom_in": [1.25, 7]` holds the full view for 1.25 seconds before easing in. Remove the pair to keep the tracked framing throughout. Older plans without these fields render as before.
 
 You can remove an entire shot by deleting its entry. Keep shots in chronological order. Each `centers` entry gives seconds from the start of that shot and the normalized horizontal and vertical center. If you change the duration, keep all keys within the new length. One key holds the camera still. Optional `reactions` pairs use absolute seconds on the original movie’s timeline. For an original wide shot, set `crop_fraction` to `1` and `centers` to `[[0, 0.5, 0.5]]`.
 

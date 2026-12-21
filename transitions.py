@@ -15,8 +15,16 @@ def continuous_ranges(active, scenes, ground, track):
             continue
         if result:
             end = result[-1][1]
-            if (0 <= a-end <= 2 and scenes[end-1] == scenes[a]
-                    and not any(ground[end:a+1])):
+            gap = a-end
+            prev, next_pose = track[end-1], track[a]
+            # A brief loss of the pose (e.g. while clipping the rope) is weak
+            # evidence for a rest. Don't jump through a continuing descent.
+            bridge = 0 <= gap <= 2
+            if 2 < gap <= 8 and prev and next_pose:
+                drop = (next_pose["world"][1]-prev["world"][1])/prev["size"]
+                bridge = ((gap <= 4 and drop > 0.35) or
+                          (abs(drop) < 0.5 and track[end:a].count(None) >= gap/2))
+            if bridge and scenes[end-1] == scenes[a] and not any(ground[end:a+1]):
                 result[-1][1] = b
                 continue
         # Look just outside the active interval for the last feet-on-floor sample.
@@ -37,6 +45,8 @@ def match_rest(track, scenes, times, end, start, aspect):
     if start-end < 2 or scenes[int(end)-1] != scenes[int(start)]:
         return None
     scene = scenes[int(start)]
+    # Don't put most of a short rest back for a marginally closer pose.
+    extension = min(2.0, (start-end)*0.25)
     best = None
     for i in range(max(0, int(end)-1), min(len(track), int(end)+5)):
         p = track[i]
@@ -46,7 +56,7 @@ def match_rest(track, scenes, times, end, start, aspect):
             q = track[j]
             if not q or scenes[j] != scene or times[j]-times[i] < 1:
                 continue
-            if times[i] < end-1 or times[j] > start+1 or times[j] < start-4.5:
+            if not (end-1 <= times[i] <= end+extension and start-extension <= times[j] <= start+1):
                 continue
             # Do not lengthen a rest through an occlusion to reach a matching pose.
             if (sum(o is None for o in track[int(end):i]) >= 2
@@ -98,8 +108,10 @@ def refine_match(read_frames, track, times, pair, aspect, end, start):
     except subprocess.CalledProcessError:
         # A phone recording can have a gap at a candidate timestamp.
         return times[i], times[j]
+    # Keep the fine adjustment from undoing the trim made by the pose pass.
+    minimum = max(1, (start-end)*0.65)
     best = min(((sum(abs(u-v) for u, v in zip(a, b)), t, s)
-                for t, a in left for s, b in right if s-t >= 1), default=None)
+                for t, a in left for s, b in right if s-t >= minimum), default=None)
     return best[1:] if best else (times[i], times[j])
 
 

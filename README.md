@@ -8,7 +8,7 @@ python3 apply_review.py "/path/to/your-footage.mov"
 
 The script asks about music, color, and background noise. Press Return at each prompt for the defaults.
 
-1. Drag in a music file or press Return for camera audio only. Music gets quieter under voices.
+1. Drag in a music file or press Return for camera audio only. The editor sets background music to −24 LUFS by default and lowers it further under voices. This also applies to `--music`.
 2. Enter `y` for a subtle warm filter. The default keeps the original colors.
 3. Press Return to reduce wind and steady noise, or enter `n` to skip cleanup.
 

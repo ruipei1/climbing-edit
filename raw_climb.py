@@ -1488,7 +1488,7 @@ def raw_workflow(args, music, grade):
                                       args.denoise, with_music=bool(music))
         if music:
             mixed = work / "mixed.mp4"
-            mix_music(picture, music, mixed, music_lufs=-20)
+            mix_music(picture, music, mixed)
             picture = mixed
         tracks = probe(picture)
         v = next(s for s in tracks if s["codec_type"] == "video")

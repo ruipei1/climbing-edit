@@ -36,10 +36,11 @@ python3 apply_review.py "/path/to/your-footage.mov" --editing updated --output "
 
 - **Opening.** The first climbing shot starts with the full wall for 1.25 seconds, then zooms gradually into the tracked framing by second seven. A shorter shot finishes the zoom earlier. Shots under five seconds and shots already framed wide skip the zoom.
 - **Continuous movement.** The editor keeps a few seconds of preparation before takeoff. It bridges brief gaps on the same wall, including short losses of tracking while clipping. Classic mode also checks for foot and hand movements near a cut before trimming.
-- **Rests.** The editor looks for planted feet, steady hips and a hand on the same hold. This helps it shorten shake-outs within an otherwise active sequence. It looks for matching poses and compares nearby images ten times a second to place the cut. Consecutive shots of the same climb share a camera path, even when the poses differ.
+- **Rests.** The editor looks for planted feet, steady hips and a hand on the same hold. This helps it shorten shake-outs within an otherwise active sequence. It checks hands, feet, hips, shoulders and head, then compares movement over 0.4 seconds at ten samples per second. A wider comparison also checks for jumps elsewhere in the frame, including the belayer. If a tracked pause of up to eight seconds has no close match, the editor can keep it. This helps preserve clips and reaches. Review the cut list when a hand is hidden or people cross the frame.
+- **Motion across a cut.** Consecutive shots on the same wall share a camera path. Close matches cut directly. For small differences, the renderer aligns frames from both sides with optical flow for about 0.3 or 0.47 seconds. Both views use the same moving crop. This takes extra rendering time near cuts and leaves the total frame count unchanged. Large mismatches across long breaks use a direct cut.
 - **Falls.** A rapid drop followed by a sustained hang keeps the approach, fall, catch and first swing. The editor skips the middle of the hang until it detects a new grip, progress or a change in tracking. It keeps the first move back up even when it resembles an earlier attempt. Check the cut list if someone is working moves at the same height.
 - **Return.** The camera eases back to a wide view for a continuous landing when the preceding shot has room. After a gap, a 0.4-second dissolve introduces the return.
-- **Sound.** Camera audio crossfades over 0.8 seconds across gaps, using extra sound from both sides of the cut to keep reactions in sync. Short clips and small gaps can shorten the blend. Music runs over the finished timeline.
+- **Sound.** Camera audio crossfades over one second at motion transitions and 0.8 seconds at other gaps, using extra sound from both sides of the cut to keep reactions in sync. Short clips and small gaps can shorten the blend. Music runs over the finished timeline.
 
 For the previous behavior, add `--no-transitions` when analyzing a raw movie. This skips the camera zooms, the additional rest and catch checks, and the cut and audio transitions. It works with either editing mode.
 
@@ -62,6 +63,8 @@ python3 apply_review.py --use-plan "/path/to/your-footage - auto edit.json" --ou
 ```
 
 Reusing a saved plan preserves its timing, zoom and transitions. Older plans keep their original cuts. The `editing` and `transitions` fields record how a plan was made. Each incoming shot's optional `transition` entry controls its join, with `video` and `audio` durations in seconds. If you remove a shot, check the join on the following shot and remove the entry if it becomes the first shot. To regenerate cuts and framing, run the raw movie again with a new output name. Pass your music choice again on export.
+
+A new matched cut may include `"motion": 0.3` in the incoming shot’s `transition`. This is the total interpolation time in seconds. Use 0 to 0.6 and keep `"video": 0` for a match. If fingers or a rope look doubled, try moving the cut to a quieter moment or remove `motion` to use the same timing with a direct cut. Plans without `motion` keep their original rendering behavior.
 
 The optional `zoom_in` and `zoom_out` pairs give the start and end times in seconds from the start of that shot. For example, `"zoom_in": [1.25, 7]` holds the full view for 1.25 seconds before easing in. Remove the pair to keep the tracked framing throughout. Older plans without these fields render as before.
 

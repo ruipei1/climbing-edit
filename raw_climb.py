@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from transitions import continuous_ranges, match_cuts, refine_match, render_ambience, timeline
+from transitions import continuous_ranges, match_cuts, motion_handles, refine_match, render_ambience, timeline
 from rests import trim_rests
 from apply_review import binary, grade_filter, h264_options, mix_music, probe
 
@@ -925,6 +925,13 @@ def plan_edit(source, video, frames, audio, anchor, *, editing="classic", transi
         frames, audio, duration, w/h, anchor, editing, reactions, transitions)
     rows = [row for row in rows if row[1]-row[0] >= 0.25]
     joins = match_cuts(rows, tr, sc, frames, w/h, refine) if transitions else [None]*len(rows)
+    # Merge any short setups retained by the motion check. A single
+    # decode keeps the original cadence and continuous location sound.
+    for k in reversed(range(1, len(rows))):
+        if (transitions and joins[k] is None and rows[k-1][2] == rows[k][2] == "climb"
+                and rows[k-1][1] == rows[k][0] and sc[int(rows[k][0])-1] == sc[int(rows[k][0])]):
+            rows[k-1][1] = rows[k][1]
+            del rows[k], joins[k]
     # Both selectors feed the same stabilized camera and reaction-aware mix.
     shots = []
     for (a, b, kind, reason), join in zip(rows, joins):
@@ -1065,7 +1072,7 @@ def analyze(source, streams, work, anchor, language, *, editing="classic", trans
         speech.result()
     video = next(s for s in streams if s["codec_type"] == "video")
     def refine(*args):
-        return refine_match(lambda *params: read_luma(source, work, *params), *args)
+        return refine_match(lambda *params: read_luma(source, work, *params), *args, smooth=True)
 
     return plan_edit(source, video, json.loads(poses.read_text()), json.loads(sound.read_text()), anchor,
                      editing=editing, transitions=transitions, refine=refine)
@@ -1163,6 +1170,11 @@ def validate(plan, source, video):
                 (join["type"] == "dissolve") == (join["video"] > 0)
             ):
                 raise ValueError("Invalid transition durations in the plan.")
+            if "motion" in join and not (
+                join["type"] == "match" and isinstance(join["motion"], (int, float))
+                and 0 <= join["motion"] <= 0.6
+            ):
+                raise ValueError("Invalid motion transition in the plan.")
         if not last - 0.0001 <= s["start"] < s["end"] <= duration + 0.001:
             raise ValueError("Shots must be in order, non-overlapping and within the raw timeline.")
         last = s["end"]
@@ -1187,7 +1199,7 @@ def validate(plan, source, video):
             prev = t
 
 
-def camera_command(source, work, start, rate, width, height, fraction, centers):
+def camera_command(source, work, start, rate, width, height, fraction, centers, blends=None):
     exe = work / "smooth-pan"
     if not exe.exists():
         if sys.platform != "darwin" or not shutil.which("swiftc"):
@@ -1196,31 +1208,31 @@ def camera_command(source, work, start, rate, width, height, fraction, centers):
                         str(Path(__file__).with_name("SmoothPan.swift")), "-o", str(exe)], check=True)
     spec = work / "pan.json"
     spec.write_text(json.dumps(dict(
-        start=start, rate=rate, width=width, height=height, fraction=fraction, centers=centers,
+        start=start, rate=rate, width=width, height=height, fraction=fraction, centers=centers, blends=blends,
     )))
     return [str(exe), str(source), str(spec)]
 
 
 def read_luma(source, work, start, fraction, center, count):
     """The first plane of each small NV12 frame is its luminance."""
-    command = camera_command(source, work, start, 10, 32, 56, fraction, [center]*count)
+    command = camera_command(source, work, start, 10, 48, 80, fraction, [center]*count)
     pixels = subprocess.check_output(command)
-    n = 32*56
+    n = 48*80
     return [pixels[i:i+n] for i in range(0, len(pixels), n*3//2)]
 
 
-def shot_camera(source, shot, frames, rate, width, height, work, limit=None):
+def shot_camera(source, shot, frames, rate, width, height, work, limit=None, blends=None):
     fraction = shot["crop_fraction"]
     path = shot_path(shot, frames, rate)
-    return camera_command(source, work, shot["start"], rate, width, height, fraction, path[:limit])
+    return camera_command(source, work, shot["start"], rate, width, height, fraction, path[:limit], blends)
 
 
-def render_chunk(command, source, shot, frames, rate, width, height, work):
+def render_chunk(command, source, shot, frames, rate, width, height, work, blends=None):
     """Stream subpixel pans to the encoder. Locked shots need no extra decoder."""
-    if not needs_pan(shot):
+    if not (blends or needs_pan(shot)):
         subprocess.run(command, check=True)
         return
-    pan = shot_camera(source, shot, frames, rate, width, height, work)
+    pan = shot_camera(source, shot, frames, rate, width, height, work, blends=blends)
     with subprocess.Popen(pan, stdout=subprocess.PIPE) as camera:
         try:
             subprocess.run(command, stdin=camera.stdout, check=True)
@@ -1282,12 +1294,13 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True, with_m
     shots = plan["shots"]
     timing = timeline(shots, rate)
     total_frames = timing[-1].end
+    blends = motion_handles(shots, timing, rate)
 
     def picture_input(command, index, *, head=False):
         """Use the same framing for a dissolve and for its continuing shot."""
         shot, clock = shots[index], timing[index]
         count = clock.overlap if head else clock.frames
-        if needs_pan(shot):
+        if blends[index] or needs_pan(shot):
             pipe = "pipe:0"
             if head:
                 # stdin can already carry the outgoing pan. Cache only the few
@@ -1343,7 +1356,7 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True, with_m
                     "-video_track_timescale", str(rate*1000), "-movie_timescale", "48000",
                     "-map_metadata", "-1", str(chunk)]
         print(f"Rendering {i + 1}/{len(shots)}: {start:.1f}–{end:.1f}s ({s['kind']})", flush=True)
-        render_chunk(command, source, s, clock.frames, rate, out_w, out_h, work)
+        render_chunk(command, source, s, clock.frames, rate, out_w, out_h, work, blends[i])
         tracks = probe(chunk)
         if int(tracks[0]["nb_frames"]) != frames:
             raise RuntimeError(f"Incomplete picture in shot {i+1}. Expected {frames} frames, got {tracks[0]['nb_frames']}.")

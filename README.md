@@ -6,13 +6,17 @@ In Terminal, open the `climbing-edit` folder and run the editor with one raw mov
 python3 apply_review.py "/path/to/your-footage.mov"
 ```
 
-The script asks about music, color, and background noise. Press Return at each prompt for the defaults.
+After analysis, a local browser page opens with up to eight numbered climbing moments. Play the muted clips, click **Add to intro** in the order you want, then use the arrows to rearrange them. Click **Use this order** or **Skip intro**. Return to Terminal for the music, color, and noise prompts.
+
+You can also type the numbers in Terminal, such as `03,06,04`, or press Return to skip. Closing the browser tab leaves the Terminal prompt active. The previews stay on your Mac.
+
+The editor aims for a six-second intro. It takes a short section around the main move in each selected clip and eases back to the original opening. The full climb keeps its original edits. Music runs continuously across the intro and the climb.
 
 1. Drag in a music file or press Return for camera audio only. The editor sets background music to −24 LUFS by default and lowers it further under voices. This also applies to `--music`.
 2. Enter `y` for a subtle warm filter. The default keeps the original colors.
 3. Press Return to reduce wind and steady noise, or enter `n` to skip cleanup.
 
-For a new video with no prompts, run `python3 apply_review.py "/path/to/your-footage.mov" --no-music --no-grade --denoise`. Replace `--denoise` with `--no-denoise` to disable cleanup.
+For a new video with no prompts, run `python3 apply_review.py "/path/to/your-footage.mov" --no-intro --no-music --no-grade --denoise`. Replace `--denoise` with `--no-denoise` to disable cleanup.
 
 The export and its cut list appear next to the footage as `your-footage - auto edit.mp4` and `your-footage - auto edit.json`.
 
@@ -21,6 +25,23 @@ For a fresh analysis of footage that already has an edit, use a new output name.
 ```sh
 python3 apply_review.py "/path/to/your-footage.mov" --output "/path/to/second edit.mp4" --music "/path/to/music.mp3" --no-grade
 ```
+
+## Review the intro again
+
+The editor looks for reaches, changes of stance, high steps, rapid drops and other movement in retained climbing shots. It numbers the suggestions by time in the raw movie. Labels are estimates from body tracking, so check the clips themselves. If no clear moves are found, the original opening stays in place.
+
+The JSON plan stores numbered previews as source times and crops in `intro.moments` and your playback order in `intro.order`. The first moment is 1. A saved plan reuses its order unless you change it. To review the same moments again without rerunning analysis, use a new output name.
+
+```sh
+python3 apply_review.py --use-plan "/path/to/your-footage - auto edit.json" --choose-intro --output "/path/to/another intro.mp4"
+```
+
+- `--no-intro` skips the picker and starts with the original opening.
+- `--intro-order 3,6,4` uses those numbers in that order without opening the picker. Each number can be used once.
+- `--plan-only` saves suggestions without prompting or exporting. Add `--choose-intro` to pick the intro while making the plan.
+- In a noninteractive run, a new movie defaults to no intro. A saved plan keeps its choices. Older plans without suggestions work as before. Analyze the raw movie again to generate suggestions for those plans.
+
+When changing an intro with `--use-plan`, use a new output name to save a separate JSON plan beside the new export. The original plan stays unchanged.
 
 ## Choose the cuts
 

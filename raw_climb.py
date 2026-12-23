@@ -16,7 +16,8 @@ import tempfile
 
 from transitions import continuous_ranges, match_cuts, motion_handles, refine_match, render_ambience, timeline
 from rests import trim_rests
-from apply_review import binary, grade_filter, h264_options, mix_music, probe
+from highlights import check_order, parse_order, playback_shots, suggest_moments, validate_moments
+from apply_review import binary, choose_finish, grade_filter, h264_options, mix_music, probe
 
 
 def quantile(values, q, default=0.0):
@@ -1000,6 +1001,7 @@ def plan_edit(source, video, frames, audio, anchor, *, editing="classic", transi
         "speech_analysis": audio["transcript"],
         "shots": shots,
         "excluded": dropped,
+        "intro": {"moments": suggest_moments(shots, tr, sc, w/h), "order": []},
     }
 
 
@@ -1157,6 +1159,12 @@ def validate(plan, source, video):
     duration = float(video["duration"])
     if source.stat().st_size != plan["source_bytes"] or abs(duration - plan["duration"]) > 0.03:
         raise ValueError("The raw file does not match this edit plan.")
+    if "intro" in plan:
+        intro = plan["intro"]
+        if not isinstance(intro, dict):
+            raise ValueError("Invalid intro in the plan.")
+        validate_moments(intro.get("moments"), duration)
+        check_order(intro.get("order", []), len(intro["moments"]))
     last = 0.0
     if not plan["shots"]:
         raise ValueError("The plan contains no retained shots.")
@@ -1291,7 +1299,7 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True, with_m
     out_w, out_h = (max(2, 2 * round(k * scale / 2)) for k in (w, h))
     has_audio = any(s["codec_type"] == "audio" for s in streams)
     encoder = h264_options({**video, "bit_rate": "18000000" if max(out_w, out_h) > 1280 else "8000000"})
-    shots = plan["shots"]
+    shots = playback_shots(plan)
     timing = timeline(shots, rate)
     total_frames = timing[-1].end
     blends = motion_handles(shots, timing, rate)
@@ -1408,7 +1416,7 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True, with_m
             sound = cleaned
             af = f"atrim=end_sample={samples},asetpts=N/SR/TB"
     if has_audio:
-        af += "," + camera_levels(plan["shots"], rate, with_music)
+        af += "," + camera_levels(shots, rate, with_music)
     subprocess.run(
         inputs + sound
         + [
@@ -1444,7 +1452,29 @@ def render_plan(source, plan, streams, work, output, grade, denoise=True, with_m
     return total_frames, total_frames / rate
 
 
-def raw_workflow(args, music, grade):
+def select_intro(args, source, plan, work):
+    prompt = args.choose_intro or (not args.use_plan and not args.plan_only and sys.stdin.isatty())
+    intro = plan.get("intro")
+    if not intro or not intro["moments"]:
+        if args.intro_order is not None or (args.choose_intro and not intro):
+            raise ValueError("No intro moments in this plan. Analyze the original movie to suggest moments.")
+        if prompt and not args.no_intro:
+            print("No distinct climbing moves found for an intro. Keeping the original opening.")
+        return
+    moments = intro["moments"]
+    if args.no_intro:
+        intro["order"] = []
+    elif args.intro_order is not None:
+        intro["order"] = parse_order(args.intro_order, len(moments))
+    elif prompt:
+        from intro_picker import choose_intro
+
+        intro["order"] = choose_intro(source, moments, work)
+    if intro.get("order"):
+        print("Intro order is " + " → ".join(f"{i:02}" for i in intro["order"]), flush=True)
+
+
+def raw_workflow(args):
     supplied = bool(args.use_plan)
     if supplied:
         plan = json.loads(args.use_plan.read_text())
@@ -1464,7 +1494,10 @@ def raw_workflow(args, music, grade):
     plan_path = output.with_suffix(".json")
     if not args.plan_only and output.exists():
         raise FileExistsError(f"Output already exists: {output}. Use --output for a new filename.")
-    if not supplied and plan_path.exists():
+    # A new order on a saved plan can be saved beside a new output, never over the input.
+    override = args.choose_intro or args.no_intro or args.intro_order is not None
+    save_plan = not supplied or (override and args.use_plan.resolve() != plan_path)
+    if save_plan and plan_path.exists():
         raise FileExistsError(
             f"Plan already exists: {plan_path}. Use --use-plan or choose a new --output."
         )
@@ -1476,13 +1509,16 @@ def raw_workflow(args, music, grade):
             plan = analyze(source, streams, work, parse_anchor(args.subject), args.language,
                            editing=editing, transitions=args.transitions)
         validate(plan, source, video)
-        if not supplied:
+        select_intro(args, source, plan, work)
+        if save_plan:
+            plan["source"] = str(source)
             draft = work / "plan.json"
             draft.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n")
             os.link(draft, plan_path)
             print(f"Saved cut and framing plan: {plan_path}", flush=True)
         if args.plan_only:
             return
+        music, grade = choose_finish(args)
         picture = work / "edit.mp4"
         count, duration = render_plan(source, plan, streams, work, picture, grade,
                                       args.denoise, with_music=bool(music))

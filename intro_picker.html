@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Choose your intro · Climbing edit</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; color: #eff4eb; background: #101615; font: 16px/1.45 system-ui, sans-serif }
+  main { max-width: 1060px; margin: auto; padding: 28px 20px 60px }
+  h1 { margin: 0; font-size: clamp(28px,4vw,40px); letter-spacing: -.04em }
+  p { margin: 6px 0 12px; color: #bdcbc6 }
+  .bar { position: sticky; top: 0; z-index: 2; background: #101615; padding: 12px 0;
+         border-bottom: 1px solid #37403c; margin-bottom: 18px }
+  .bar, #order, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
+  #order { flex: 1 1 320px; font-variant-numeric: tabular-nums }
+  button { background: #32413b; color: inherit; padding: 10px 14px; border: 0;
+           cursor: pointer; font: 600 14px system-ui; border-radius: 9px }
+  button:hover { filter: brightness(1.25) }
+  button:focus-visible { outline: 3px solid #f9b271 }
+  button:disabled { opacity: .45; cursor: default }
+  #use, [aria-pressed=true] { background: #c0ee86; color: #172612 }
+  .token { background: #29392b; border-radius: 9px; color: #c0ee86; padding-left: 10px }
+  .token button { background: transparent; padding: 9px 7px; font-size: 16px }
+  section { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 16px }
+  article { border: 1px solid #35443d; border-radius: 14px; background: #1d2924; padding: 8px }
+  video { width: 100%; display: block; border-radius: 8px; background: #070c09;
+          aspect-ratio: 3/4; object-fit: contain }
+  h2 { font-size: 15px; margin: 10px 3px; white-space: pre-wrap; font-variant-numeric: tabular-nums }
+  article button { width: 100% }
+  @media (max-width: 850px) { section { grid-template-columns: repeat(2, minmax(0,1fr)) } }
+  @media (max-width: 460px) { section { grid-template-columns: 1fr } }
+</style>
+<body>
+<main>
+  <h1>Choose your intro</h1>
+  <p>Play a clip to review it. Add moments in playback order and use the arrows to rearrange them.
+     The intro uses about six seconds total, then returns to the start of the climb.</p>
+  <div class="bar">
+    <div id="order" aria-live="polite"></div>
+    <div class="actions">
+      <button id="skip">Skip intro</button>
+      <button id="use" disabled>Use this order</button>
+    </div>
+  </div>
+  <section><!-- cards --></section>
+  <p>Times refer to the original footage. Previews are muted. You can also enter your order in Terminal.</p>
+</main>
+<script>
+  const order = [];
+  const tray = document.querySelector('#order');
+  const use = document.querySelector('#use');
+  const buttons = document.querySelectorAll('[data-id]');
+  const videos = document.querySelectorAll('video');
+  const number = n => String(n).padStart(2, '0');
+  videos.forEach(video => video.onplay = () => videos.forEach(v => { if (v !== video) v.pause() }));
+  function update() {
+    use.disabled = !order.length;
+    buttons.forEach(button => {
+      const pos = order.indexOf(Number(button.dataset.id));
+      button.setAttribute('aria-pressed', pos >= 0);
+      button.textContent = pos < 0 ? '+ Add to intro' : '✓ Pick ' + (pos+1) + ' · Remove';
+    });
+    tray.textContent = order.length ? 'Order' : 'No moments selected';
+    order.forEach((id, i) => {
+      const token = document.createElement('span');
+      token.className = 'token';
+      token.textContent = number(id);
+      for (const step of [-1, 1]) {
+        const move = document.createElement('button');
+        move.textContent = step < 0 ? '←' : '→';
+        move.setAttribute('aria-label', 'Move ' + number(id) + (step < 0 ? ' earlier' : ' later'));
+        move.disabled = !order[i+step];
+        move.onclick = () => {
+          [order[i], order[i+step]] = [order[i+step], order[i]];
+          update();
+        };
+        token.append(move);
+      }
+      tray.append(token);
+    });
+  }
+  buttons.forEach(button => button.onclick = () => {
+    const id = Number(button.dataset.id);
+    const pos = order.indexOf(id);
+    if (pos < 0) order.push(id);
+    else order.splice(pos, 1);
+    update();
+  });
+  async function finish(ids) {
+    videos.forEach(v => v.pause());
+    document.querySelectorAll('button').forEach(b => b.disabled = true);
+    try {
+      const response = await fetch(location.href, {method: 'POST', body: ids.join(',')});
+      if (!response.ok) throw Error();
+      document.querySelector('main').innerHTML = '<h1>Return to Terminal</h1><p>' +
+        (ids.length ? 'Intro order ' + ids.map(number).join(' → ') : 'Intro skipped') +
+        '. You can close this tab.</p>';
+    } catch {
+      tray.textContent = 'Check Terminal to finish your selection. Enter ' + (ids.join(',') || 'skip') + ' if prompted.';
+    }
+  }
+  use.onclick = () => finish(order);
+  document.querySelector('#skip').onclick = () => finish([]);
+  update();
+</script>
+</body>
+</html>

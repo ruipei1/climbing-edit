@@ -267,6 +267,14 @@ def choose_effect(option, prompt, default):
         print("Enter y or n.")
 
 
+def choose_finish(args, suggested=None):
+    music = choose_music(args, suggested)
+    grade = choose_effect(args.grade, "Apply the subtle warm filter?", False)
+    args.denoise = choose_effect(args.denoise, "Reduce wind and steady background noise?",
+                                 args.mix_existing is None)
+    return music, grade
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -317,6 +325,13 @@ def main():
         metavar="FILE.mp4",
         help="Destination for a raw edit and its adjacent JSON plan",
     )
+    intro_options = parser.add_mutually_exclusive_group()
+    intro_options.add_argument("--choose-intro", action="store_true",
+                               help="Review intro moments again, including when using a saved plan")
+    intro_options.add_argument("--intro-order", metavar="NUMBERS",
+                               help="Use these intro moments in order without prompting, e.g. 3,6,4")
+    intro_options.add_argument("--no-intro", action="store_true",
+                               help="Skip the intro and its prompt")
     grade_options = parser.add_mutually_exclusive_group()
     grade_options.add_argument(
         "--grade", action="store_true", help="Apply the subtle warm filter without prompting"
@@ -351,22 +366,19 @@ def main():
         parser.error("--plan-only and --subject apply when analyzing new raw footage.")
     if not (args.raw or args.use_plan) and (args.output or args.plan_only or args.subject or args.language!="en-US"):
         parser.error("--output, --plan-only, --subject and --language belong to raw footage mode.")
-    plan = json.loads(args.review.read_text()) if args.review else {}
-    suggested = (args.review.parent / plan["suggested_music"]) if plan.get("suggested_music") else None
-    music, grade = None, False
-    if not args.plan_only:
-        music = choose_music(args, suggested)
-        grade = choose_effect(args.grade, "Apply the subtle warm filter?", False)
-        args.denoise = choose_effect(args.denoise, "Reduce wind and steady background noise?",
-                                     args.mix_existing is None)
+    if not (args.raw or args.use_plan) and (args.choose_intro or args.no_intro or args.intro_order is not None):
+        parser.error("Intro choices apply only to raw movies and --use-plan.")
     if args.raw or args.use_plan:
         from raw_climb import raw_workflow
 
         try:
-            raw_workflow(args, music, grade)
+            raw_workflow(args)
         except (ValueError, FileExistsError) as exc:
             raise SystemExit(str(exc)) from None
         return
+    plan = json.loads(args.review.read_text()) if args.review else {}
+    suggested = (args.review.parent / plan["suggested_music"]) if plan.get("suggested_music") else None
+    music, grade = choose_finish(args, suggested)
     if args.mix_existing:
         if music is None and not grade and not args.denoise:
             print("Music and filter skipped.")

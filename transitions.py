@@ -262,14 +262,17 @@ def timeline(shots, rate):
             prev = result[-1]
             start = prev.end
             gap = shot["start"]-shots[i-1]["end"]
-            if gap > 0.001 and join:
+            # Intro clips can jump backward or forward on the source timeline.
+            replay = shots[i-1].get("kind") == "intro"
+            if join and (replay or gap > 0.001):
                 # Neither handle can consume more than half of a very short shot.
                 limit = min(prev.frames, frames)//2
                 overlap = min(round(join["video"]*rate), limit)
                 start -= overlap
                 # Borrow ambience on both sides of the gap. Only the picture
                 # dissolve shortens the edit. A match cut loses no frames.
-                crossfade = round(48000*min(join["audio"], gap+overlap/rate,
+                available = 2*shot["start"] if replay else gap
+                crossfade = round(48000*min(join["audio"], available+overlap/rate,
                                               min(prev.frames, frames)/rate))
         result.append(Timing(start, frames, overlap, crossfade))
     return result
@@ -331,10 +334,11 @@ def render_ambience(ff, source, shots, timing, rate, work):
                     chain = ["aresample=48000", "aformat=channel_layouts=stereo", "apad",
                              f"atrim=end_sample={length}", "asetpts=N/SR/TB"]
                     fade = min(16800 if shot["kind"] == "landing" else 5760, length//2)
-                    if not i or (not clock.crossfade and shot["start"]-shots[i-1]["end"] > 0.001):
+                    if not i or (not clock.crossfade and (
+                            shots[i-1]["kind"] == "intro" or shot["start"]-shots[i-1]["end"] > 0.001)):
                         chain.append(f"afade=t=in:ns={fade}")
                     if i+1 == len(shots) or (not timing[i+1].crossfade and
-                                             shots[i+1]["start"]-shot["end"] > 0.001):
+                            (shot["kind"] == "intro" or shots[i+1]["start"]-shot["end"] > 0.001)):
                         chain.append(f"afade=t=out:ss={length-fade}:ns={fade}")
                     filters.append(f"[{j}:a:0]{','.join(chain)}[a{j}]")
                 if j:
